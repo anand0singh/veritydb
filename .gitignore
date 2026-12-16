@@ -1,0 +1,24 @@
+# Build outputs and binaries
+/bin/
+/.tmp/
+*.exe
+*.test
+*.out
+*.prof
+
+# Generated verification and local artifacts
+/artifacts/
+
+# Local runtime / disposable cluster directories
+/data/
+*.db
+*.wal
+*.log
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

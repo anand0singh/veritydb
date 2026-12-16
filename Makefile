@@ -1,0 +1,38 @@
+.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04
+
+build:
+	go build ./cmd/verityd ./cmd/verityctl ./cmd/veritycluster
+
+fmt-check:
+ifeq ($(OS),Windows_NT)
+	@powershell -NoProfile -Command "$$out = gofmt -l .; if ($$out) { $$out; exit 1 }"
+else
+	@test -z "$$(gofmt -l .)" || (gofmt -l . && exit 1)
+endif
+
+vet:
+	go vet ./...
+
+test:
+	go test -count=1 ./...
+
+test-repeat:
+	go test -count=3 ./internal/model ./internal/config ./internal/testkit
+
+test-race:
+	go test -race -count=1 ./...
+
+fuzz:
+	go test ./internal/model -run='^$$' -fuzz='^FuzzDecodeCommand$$' -fuzztime=10s
+
+verify-phase-01:
+	go run ./scripts/verify_phase_01.go
+
+verify-phase-02:
+	go run ./scripts/phase02
+
+verify-phase-03:
+	go run ./scripts/phase03
+
+verify-phase-04:
+	go run ./scripts/phase04

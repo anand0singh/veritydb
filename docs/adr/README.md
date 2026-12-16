@@ -1,0 +1,38 @@
+# VerityDB Architecture Decision Records (ADR Index)
+
+All decisions below were authored and self-reviewed by the implementing engineering agent during Phase 01 under parent contract `FTTDB-MASTER-01` (rev 1.0). No external human sign-off is claimed.
+
+| ID | Title | Status | Owning Milestone |
+|---|---|---|---|
+| [ADR-001](ADR-001.md) | Go Language Selection and Zero-External-Core Dependency Policy | Accepted | Phase 01 |
+| [ADR-002](ADR-002.md) | Static Three-Voter Single-Shard Cluster Topology | Accepted | Phase 01 / 06 |
+| [ADR-003](ADR-003.md) | Logical Boundary Versions vs. Wall-Clock Time | Accepted | Phase 01 / 03 |
+| [ADR-004](ADR-004.md) | Deterministic Bounded Transactions and Evaluation Semantics | Accepted | Phase 01 / 04 |
+| [ADR-005](ADR-005.md) | Explicit Canonical Binary Command Format (`VDBC` v1) and SHA-256 Fingerprint | Accepted | Phase 01 |
+| [ADR-006](ADR-006.md) | Durable Session Identities and Strict Sequential Request Admission | Accepted | Phase 01 / 08 |
+| [ADR-007](ADR-007.md) | Storage and Durability Authority Separation (Local Journal vs. Raft Log) | Proposed (normative contract) | Phase 02 / 06 |
+| [ADR-008](ADR-008.md) | Strong Read Fences via Quorum-Committed Read Barriers | Proposed (normative baseline) | Phase 09 |
+| [ADR-009](ADR-009.md) | Recovery Snapshots, History Retention, and Gated Log Compaction | Proposed (normative contract) | Phase 10 / 11 |
+| [ADR-010](ADR-010.md) | Strict Configuration Schema, Semantic vs. Operational Limits | Accepted | Phase 01 |
+| [ADR-011](ADR-011.md) | Transport Boundary and Bounded Peer/Client RPC Adapters | Proposed | Phase 05 / 12 |
+| [ADR-012](ADR-012.md) | Deterministic Testability, Independent Oracles, and Fault Isolation | Accepted | Phase 01+ |
+| [ADR-013](ADR-013.md) | Single Append-Only `local.wal` as Sole Local Recovery Authority | Accepted | Phase 02 |
+| [ADR-014](ADR-014.md) | Physical Journal Format (`VDBLOC01` / `VL01`) and Castagnoli CRC32C | Accepted | Phase 02 |
+| [ADR-015](ADR-015.md) | Store Directory Identity, `LOCK` Advisory Ownership, and Symlink Policy | Accepted | Phase 02 |
+| [ADR-016](ADR-016.md) | Explicit `CreateLocal` / `OpenLocal` / `VerifyLocal` Lifecycle and Staging | Accepted | Phase 02 |
+| [ADR-017](ADR-017.md) | Narrow Incomplete-Tail Truncation Policy and Prefix Feasibility | Accepted | Phase 02 |
+| [ADR-018](ADR-018.md) | Synchronous Write Barriers and Sticky Instance Poisoning | Accepted | Phase 02 |
+| [ADR-019](ADR-019.md) | Lock Order, Map Publication, and Immutable Byte Ownership | Accepted | Phase 02 |
+| [ADR-020](ADR-020.md) | Canonical `VDB-DIAG-01` Diagnostic Image Format and Bounds | Accepted | Phase 02 |
+| [ADR-021](ADR-021.md) | Authoritative Linux Durability Target vs. Windows NTFS Adapter | Accepted | Phase 02 |
+| [ADR-022](ADR-022.md) | Immutable Copy-on-Write Root (`internal/storage/mvcc`), Isolated Slices, and Absent-Delete Map Sharing | Accepted | Phase 03 |
+| [ADR-023](ADR-023.md) | Garbage-Collected `ReadView` Lifetime Policy Across Writes, Poisoning, and Close | Accepted | Phase 03 |
+| [ADR-024](ADR-024.md) | Explicit Boundary, Found-Mutation, and Tombstone Metadata Separation | Accepted | Phase 03 |
+| [ADR-025](ADR-025.md) | Single-Use Private `mvcc.Builder` with Irreversible `Freeze()` for Journal Replay | Accepted | Phase 03 |
+| [ADR-026](ADR-026.md) | Canonical Full-History Diagnostic Encoding (`VDB-HISTORY-01`) and Streaming Export Contract | Accepted | Phase 03 |
+| [ADR-027](ADR-027.md) | `VDBLOC02`/`VL02` Journal Format, Mixed Legacy Prefix, and Explicit Copy-and-Install Upgrade | Accepted | Phase 04 |
+| [ADR-028](ADR-028.md) | Local `(ClientID, Sequence)` Persistence Without Premature Session Deduplication | Accepted | Phase 04 |
+| [ADR-029](ADR-029.md) | Deterministic Business Rejection Ordering, Explicit Failure Presence, and Boundary Advancement | Accepted | Phase 04 |
+| [ADR-030](ADR-030.md) | `MUTATION_VERSION_EQUAL` Tombstone Absence and Version-Zero Policy | Accepted | Phase 04 |
+| [ADR-031](ADR-031.md) | Bounded Incremental Incomplete-Tail Classifier for `VDBC` Transaction Frames | Accepted | Phase 04 |
+| [ADR-032](ADR-032.md) | Single-Writer Transaction Preparation, Cancellation Boundary, and Atomic Publication | Accepted | Phase 04 |

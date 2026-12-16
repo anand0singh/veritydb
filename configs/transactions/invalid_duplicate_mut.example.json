@@ -1,0 +1,17 @@
+{
+  "client_id": "00112233445566778899aabbccddeeff",
+  "sequence": "4",
+  "assertions": [],
+  "mutations": [
+    {
+      "kind": "PUT",
+      "key": "acct/A",
+      "value": "one"
+    },
+    {
+      "kind": "PUT",
+      "key": "acct/A",
+      "value": "two"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "client_id": "00112233445566778899aabbccddeeff",
+  "sequence": "2",
+  "assertions": [
+    {
+      "kind": "INTEGER_EQUAL",
+      "key": "acct/B",
+      "int_value": "425"
+    }
+  ],
+  "mutations": []
+}

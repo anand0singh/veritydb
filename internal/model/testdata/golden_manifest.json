@@ -1,0 +1,18 @@
+{
+  "fixtures": [
+    {
+      "name": "golden_transfer",
+      "file": "golden_transfer.hex",
+      "description": "Canonical atomic transfer of 125 from A to B with ClientID 00112233445566778899aabbccddeeff, Sequence 1",
+      "byte_length": 71,
+      "sha256": "2c062493ad57139d341ca250fe02721edff19f3c53b97b456fcc4b086e0a1aec"
+    },
+    {
+      "name": "golden_empty_put",
+      "file": "golden_empty_put.hex",
+      "description": "AssertAbsent + MutPut with 0-byte value on binary key 6b00ff, ClientID ffffffffffffffffffffffffffffffff, Sequence 2",
+      "byte_length": 51,
+      "sha256": "c88e8461283b17771a4928b05d638b2f59b6e88b738101f95661af10086626bf"
+    }
+  ]
+}

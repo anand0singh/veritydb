@@ -1,0 +1,28 @@
+{
+    "source":  "VerityDB Phase 03 untouched verityctl (pre-Phase 04)",
+    "wal_bytes":  373,
+    "wal_sha256":  "8371e06e9156de8d33bcc8f56ad7c3c5757236d290b094f226f29a90da98e315",
+    "applied_index":  7,
+    "diag_bytes":  111,
+    "diag_sha256":  "fc2b80077ab1fd0bf75523cd5afde044706c7fbcda29e27c5f7befd925ca04c5",
+    "diag_hex":  "5644422d444941472d30310000000000000007000000000000000300000006000000080000000000000001616363742f4100000000000003e800000006000000080000000000000002616363742f42000000000000012c0000000300000005000000000000000762696e00010200ff",
+    "history_bytes":  216,
+    "history_sha256":  "61664cde83fd9d6c2e41c9ae74b69178ff18e2ecc32d0afdc9ae539154ab10c6",
+    "history_hex":  "5644422d484953544f52592d303100000000000000070000000000000000000000000000000400000006616363742f4100000000000000010000000000000001010000000800000000000003e800000006616363742f42000000000000000100000000000000020100000008000000000000012c0000000362696e00000000000000020000000000000006010000000500010200ff0000000000000007010000000500010200ff00000005656d7074790000000000000002000000000000000301000000062d2d6a736f6e00000000000000040200000000",
+    "verify_report":  {
+                          "discard_bytes":  "0",
+                          "file_size":  "373",
+                          "first_invalid_offset":  "373",
+                          "has_valid_header":  true,
+                          "last_valid_index":  "7",
+                          "max_key_bytes":  1024,
+                          "max_value_bytes":  65536,
+                          "prefix_digest_sha256":  "fc2b80077ab1fd0bf75523cd5afde044706c7fbcda29e27c5f7befd925ca04c5",
+                          "prefix_history_digest_sha256":  "61664cde83fd9d6c2e41c9ae74b69178ff18e2ecc32d0afdc9ae539154ab10c6",
+                          "read_only":  true,
+                          "scan_status":  "CLEAN_EOF",
+                          "store_id":  "1f5aff5382f54fe01ec5bb91950ad151",
+                          "valid_end_offset":  "373",
+                          "valid_records":  "7"
+                      }
+}

@@ -1,0 +1,23 @@
+{
+  "client_id": "00112233445566778899aabbccddeeff",
+  "sequence": "3",
+  "assertions": [
+    {
+      "kind": "INTEGER_AT_LEAST",
+      "key": "acct/A",
+      "int_value": "1000"
+    }
+  ],
+  "mutations": [
+    {
+      "kind": "ADD_INT64",
+      "key": "acct/A",
+      "delta": "-1000"
+    },
+    {
+      "kind": "ADD_INT64",
+      "key": "acct/B",
+      "delta": "1000"
+    }
+  ]
+}
