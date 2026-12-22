@@ -35,3 +35,13 @@
 ## 3. Deterministic Trace Vocabulary (Foundation for Phase 05+)
 
 `internal/testkit.Trace` defines a monotonically stepped event log (`Step uint64`, `Kind EventKind`, `Source string`, `Destination string`, `CorrelationID string`, `Detail string`) alongside a `Scenario` header (`Name`, `Seed`, `MaxSteps`, `InitialState`, `ExpectedObservations`). Phase 01 validates monotonic step ordering and round-trips trace serialization without implementing a fake network simulator.
+
+---
+
+## 4. Implemented Verification Layers (Phases 02–06)
+
+1. **OS Durability Abstraction (`internal/fsutil` & `internal/storage/journal`):** Real NTFS (`LockFileEx`, `FlushFileBuffers`, `MoveFileExW`) and Linux (`flock`, `open(O_DIRECTORY)` + `fsync`, `renameat2(RENAME_NOREPLACE)`) adapters plus deterministic `testkit.ModeledFS` crash-cut/short-write/sync-failure simulation (`Phase 02–06`).
+2. **MVCC & Atomic Transaction Oracles (`internal/storage/...`, `internal/transaction`, `internal/testkit`):** Versioned prefix-history oracles, `math/big.Int` checked arithmetic checks, v1->v2 atomic WAL upgrade crash points, and bounded `FuzzDecode*` / `FuzzFramePrefix` / `FuzzTxnPrefix` fuzzers (`Phase 03–04`).
+3. **Peer Wire Framing & Transport Fault Simulation (`internal/transport/...`, `internal/testkit/transportfix`):** Canonical `VDBRPC01` codec fuzzing, bidirectional HTTP peer proxy fault injection (`verityfixd`), and deterministic tick-ordered `transport/sim` oracle verification (`Phase 05`).
+4. **Raft Consensus Store, Single-Owner Runtime & Deterministic Simulator (`internal/raftstore`, `internal/raft`, `internal/testkit/raftsim`, `internal/testkit/raftfix`):** Generation-manifested consensus durability tests + `FuzzRaftStoreFormats`, 3-node loopback HTTP live runtime tests, seeded `raftsim.RaftOracle` verifying `P06-INV-01..24` including the Section 9.3 earlier-term commit counterexample, and real OS multi-process `verityd consensus` / `verityraftfixd` crash & partition suites (`Phase 06`).
+5. **Automated Phase Gates (`scripts/verify_phase_01.go`, `scripts/phase02..06`):** Clean artifact directories (`artifacts/phase-XX/<run-id>/manifest.json`) executing builds, `gofmt -l`, native & cross `go vet`, package build-graph isolation audits, repeatability (`-count=3`), fuzzing, benchmarks, coverage, and honest `-race`/platform `BLOCKED` -> `NO-GO` gating.

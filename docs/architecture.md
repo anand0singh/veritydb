@@ -119,3 +119,25 @@ sequenceDiagram
 
 1. **No Slice Aliasing:** `DecodeEnvelope`, `EncodeEnvelope`, and command constructors copy caller-provided byte slices (`Key`, `Value`) into owned buffers so mutating caller slices or input byte buffers after construction/decoding never alters an admitted command or its SHA-256 fingerprint.
 2. **No Package-Level Mutable Singletons:** No global clocks, no global `math/rand` calls, no global config state, and no `init()` side effects. Every generator (`testkit.NewGenerator(seed)`) and parser owns isolated state.
+
+
+---
+
+## Phase 05 Transport Layer Boundaries (`FTTDB-P05-01`)
+
+- **`internal/transport/wire`**: Imports `internal/model` and stdlib only. Owns `VDBRPC01` v1 framing, method codecs, canonical `EntryKindUserTxn` validation, batch sizing helpers, and copy-on-decode byte isolation.
+- **`internal/transport`**: Imports `internal/model`, `internal/config`, `internal/transport/wire`, stdlib. Owns `PeerCaller` / `PeerHandler` contracts, immutable static peer resolution, crypto-random `AttemptAllocator`, `CallerContext` & `AttemptMeta`, and typed `TransportError`.
+- **`internal/transport/httppeer`**: Imports `internal/model`, `internal/config`, `internal/transport`, `internal/transport/wire`, stdlib/`net/http`. Owns fixed-route peer HTTP/1.1 client/server adapters, `limitListener`, slot/control-reserve/byte budgets, `NormalPeerHandler`, and diagnostics snapshot.
+- **`internal/server`**: Imports `pkg/protocol`, `internal/config`, `internal/model`, `internal/transport`, `internal/transport/httppeer`, stdlib. Owns client listener (`/health/live`, `/health/transport-ready`, `/health/ready`, `/v1/status`, unsupported `/v1/transactions` & `/v1/read`) and two-listener `TransportRuntime` startup/rollback/shutdown supervision.
+- **`internal/transport/sim`**: Test-and-simulation deterministic logical-clock transport scheduler, link fault matrix, canonical JSONL trace writer, and independent trace verifier (`VerifyTrace`). Zero imports from production `internal/transport`, `internal/transport/httppeer`, `internal/server`, or `cmd/verityd`.
+- **`internal/testkit/transportfix`**: Test-only fixture `PeerHandler`, gated pause hooks, local `FaultProxy`, and standalone `verityfixd` executable; never imported by `cmd/*` or production packages.
+
+---
+
+## Phase 06 Consensus & Durable Raft Store Boundaries (`FTTDB-P06-01`)
+
+- **`internal/fsutil`**: Pure OS filesystem, symlink check, exclusive advisory lock (`LOCK`), `WriteAll`, `RenameNoReplace`/`RenameReplace`, `Remove`, and `SyncDir` primitives (`internal/model` + stdlib only; aliased by `internal/storage/journal` so `internal/storage*` stays completely unimported by consensus and network packages).
+- **`internal/raftstore`**: Imports `internal/fsutil`, `internal/config`, `internal/model`, `internal/transport/wire`, stdlib. Owns `VDBRID01` identity binding (`identity.bin`), `VDBRHS01` atomic hard state (`hardstate.bin`), `VDBRMF01` manifest (`raft-manifest.bin`), and generation-based `VDBRLG01` log files (`raft-log-%020d.bin`), torn-tail recovery, generation suffix replacement, and sticky poisoning on ambiguous I/O. Zero network or MVCC/WAL dependencies.
+- **`internal/raft`**: Imports `internal/config`, `internal/model`, `internal/transport`, `internal/transport/wire`, stdlib. Defines `ConsensusStore`, `Engine` (single-owner synchronous state machine returning explicit effects after durability), `Node` (single owner goroutine + prioritized control/proposal queues + bounded RPC workers), `ProposalWaiter`, and ordered `CommitConsumer` (`TranscriptConsumer` for tests).
+- **`internal/server` & `cmd/verityd`**: Extends runtime to host optional `ConsensusRuntime` (`verityd consensus init|verify|run`, `mode: "consensus-only"`, truthful `/v1/status` with lossless `Uint64String`, `/health/ready` `503 STATE_MACHINE_NOT_IMPLEMENTED`, `/v1/transactions` & `/v1/read` `501 ERR_NOT_IMPLEMENTED`) while keeping `verityd transport` and unsupported `serve`/`start`/`status` intact.
+- **`internal/testkit/raftfix` & `verityraftfixd`**: Strictly test-only fixture supervisor exposing JSON-over-stdin diagnostic proposals, ordered transcript inspection, and deterministic crash checkpoints (`os.Exit`) over the real production `raft.Node` + `raftstore.Store` + `server` runtime. Never imported by `cmd/verityd`.

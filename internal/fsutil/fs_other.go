@@ -1,6 +1,6 @@
 //go:build !linux && !windows
 
-package journal
+package fsutil
 
 import (
 	"os"
@@ -34,7 +34,7 @@ func (OSFS) AcquireLock(lockPath string, allowCreate bool) (LockHandle, error) {
 
 func (OSFS) OpenFile(path string, flag int, perm os.FileMode) (File, error) {
 	return nil, model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "platform",
-		"durable journal I/O is only implemented on linux and windows")
+		"durable store I/O is only implemented on linux and windows")
 }
 
 func (OSFS) RenameNoReplace(oldPath, newPath string) error {
@@ -45,6 +45,11 @@ func (OSFS) RenameNoReplace(oldPath, newPath string) error {
 func (OSFS) RenameReplace(oldPath, newPath string) error {
 	return model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "platform",
 		"atomic replace install is only implemented on linux and windows")
+}
+
+func (OSFS) Remove(path string) error {
+	return model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "platform",
+		"durable file removal is only implemented on linux and windows")
 }
 
 func (OSFS) SyncDir(dirPath string) error {

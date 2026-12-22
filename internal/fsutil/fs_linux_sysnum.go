@@ -1,6 +1,6 @@
 //go:build linux && (arm64 || loong64 || riscv64 || s390x || mips64 || mips64le)
 
-package journal
+package fsutil
 
 import "syscall"
 

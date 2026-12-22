@@ -54,6 +54,7 @@ type ClusterConfig struct {
 	Timing        TimingConfig
 	Limits        model.Limits
 	Operational   OperationalConfig
+	Transport     TransportConfig
 }
 
 // MemberConfig defines one static voting member.
@@ -143,6 +144,7 @@ type rawClusterConfig struct {
 	Timing        *rawTimingConfig      `json:"timing"`
 	Limits        *rawLimitsConfig      `json:"limits"`
 	Operational   *rawOperationalConfig `json:"operational"`
+	Transport     *rawTransportConfig   `json:"transport"`
 }
 
 type rawMemberConfig struct {
@@ -541,6 +543,10 @@ func normalizeAndValidate(raw rawClusterConfig, baseDir string) (ClusterConfig, 
 	if err != nil {
 		return ClusterConfig{}, err
 	}
+	tr, err := resolveAndValidateTransport(raw.Transport, limits, op)
+	if err != nil {
+		return ClusterConfig{}, err
+	}
 
 	return ClusterConfig{
 		SchemaVersion: ConfigSchemaVersion,
@@ -549,29 +555,17 @@ func normalizeAndValidate(raw rawClusterConfig, baseDir string) (ClusterConfig, 
 		Timing:        timing,
 		Limits:        limits,
 		Operational:   op,
+		Transport:     tr,
 	}, nil
 }
 
 func validateNodeID(field, id string) error {
-	if len(id) < 1 || len(id) > 64 {
-		return model.FormatCodedError(model.ErrInvalidConfig, model.CategoryConfig, field,
-			"node_id length must be 1..64, got %d", len(id))
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isLower && !isDigit {
-				return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field,
-					"node_id must begin with [a-z0-9]")
-			}
-			continue
+	if err := model.ValidateNodeID(id); err != nil {
+		var ce *model.CodedError
+		if errors.As(err, &ce) && ce != nil {
+			return model.NewError(ce.Code, ce.Category, field, ce.Message)
 		}
-		if !isLower && !isDigit && c != '-' && c != '_' {
-			return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field,
-				"node_id must contain only [a-z0-9_-]")
-		}
+		return err
 	}
 	return nil
 }
@@ -581,8 +575,12 @@ func normalizeEndpoint(field, raw string, rejectWildcard bool) (string, error) {
 		return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint must not be empty")
 	}
 	for i := 0; i < len(raw); i++ {
-		if raw[i] <= 0x20 || raw[i] == 0x7f {
+		c := raw[i]
+		if c <= 0x20 || c == 0x7f {
 			return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint must not contain whitespace or control characters")
+		}
+		if c == '@' || c == '/' || c == '?' || c == '#' || c == '\\' || c == '%' {
+			return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint must not contain URI userinfo, path, query, fragment, or zone delimiters")
 		}
 	}
 	if strings.Contains(raw, "://") {
@@ -595,8 +593,8 @@ func normalizeEndpoint(field, raw string, rejectWildcard bool) (string, error) {
 	if host == "" {
 		return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint host must not be empty")
 	}
-	if portStr == "" {
-		return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint port must not be empty")
+	if portStr == "" || portStr[0] == '0' {
+		return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint port must be a canonical nonzero decimal integer")
 	}
 	for i := 0; i < len(portStr); i++ {
 		if portStr[i] < '0' || portStr[i] > '9' {
@@ -616,12 +614,42 @@ func normalizeEndpoint(field, raw string, rejectWildcard bool) (string, error) {
 				"peer endpoint host %q must be routable, not wildcard", host)
 		}
 		normHost = ip.String()
-	} else if rejectWildcard && normHost == "*" {
-		return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field,
-			"peer endpoint host must not be wildcard '*'")
+	} else {
+		if rejectWildcard && normHost == "*" {
+			return "", model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field,
+				"peer endpoint host must not be wildcard '*'")
+		}
+		if err := validateCanonicalHostname(field, normHost); err != nil {
+			return "", err
+		}
 	}
 
 	return net.JoinHostPort(normHost, strconv.Itoa(port)), nil
+}
+
+func validateCanonicalHostname(field, host string) error {
+	if len(host) == 0 || len(host) > 253 {
+		return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint hostname length must be 1..253")
+	}
+	if host[0] == '.' || host[len(host)-1] == '.' {
+		return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint hostname must not have leading or trailing dot")
+	}
+	labels := strings.Split(host, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint hostname label must be 1..63 bytes")
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint hostname label must not begin or end with '-'")
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, field, "endpoint hostname contains invalid characters")
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeDataDir(field, raw, absBase string) (string, string, error) {

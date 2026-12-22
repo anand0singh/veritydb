@@ -1,5 +1,5 @@
 //go:build linux && 386
 
-package journal
+package fsutil
 
 const sysRenameat2 = 353

@@ -76,3 +76,35 @@ All durations are checked for overflow before conversion to `time.Duration` (`ms
 | `max_http_body_bytes` | `2097152` (2 MiB) | Must be `>= ((max_command_bytes + 2) / 3) * 4 + 4096` (using overflow-safe `uint64` arithmetic) so base64-encoded commands fit within the HTTP envelope. |
 | `max_snapshot_chunk_bytes` | `4194304` (4 MiB) | `4096 <= v <= 67108864` |
 | `max_inflight_proposals` | `256` | `1 <= v <= 16384` |
+
+
+---
+
+## Phase 05 Transport Configuration Additions (`schema_version: 1`)
+
+Phase 05 adds an optional top-level `"transport"` object while preserving `schema_version: 1` compatibility for existing Phase 01–04 configuration files (omitted `"transport"` resolves the documented reference defaults below; explicit invalid, null, unknown, zero, negative, or overflowing values fail with `ErrInvalidConfig`).
+
+### Cluster-Semantic Wire Limits (Included in `SemanticFingerprint`)
+- `max_identity_bytes` (`int`, default `128`, range `[64..128]`): wire identity field limit covering `NodeID` (`<= 64` B) and `ClusterID` (`16` B).
+- `max_append_entries` (`int`, default `64`, range `[1..1024]`): maximum entries in one `AppendEntries` RPC.
+- `max_ordinary_frame_bytes` (`int`, omitted default `max(2097152, 52+3*max_identity_bytes+36+24+limits.max_command_bytes)`): must accommodate at least one maximum legal `VDBC` user command with envelope and entry headers; max `33,554,432`. Decoupled from `operational.max_http_body_bytes` (which applies to client JSON+base64 requests).
+- `max_snapshot_frame_bytes` (`int`, omitted default `operational.max_snapshot_chunk_bytes + 4096`): must accommodate `52 + 3*max_identity_bytes + 128 + operational.max_snapshot_chunk_bytes`; max `operational.max_snapshot_chunk_bytes + 65536`.
+
+### Node-Local Operational Tuning (Excluded from `SemanticFingerprint`)
+- `attempt_timeout_ms` (`250`, `[1..60000]`)
+- `handler_budget_ms` (`200`, `[1..attempt_timeout_ms]`)
+- `snapshot_attempt_budget_ms` (`5000`, `[attempt_timeout_ms..300000]`)
+- `dial_timeout_ms` (`150`, `[1..attempt_timeout_ms]`)
+- `response_header_timeout_ms` (`200`, `[1..attempt_timeout_ms]`)
+- `header_read_timeout_ms` (`2000`, `[1..60000]`)
+- `idle_conn_timeout_ms` (`30000`, `[1..600000]`)
+- `shutdown_timeout_ms` (`2000`, `[1..60000]`)
+- `max_http_header_bytes` (`16384`, `[4096..1048576]`)
+- `max_inflight_per_peer` (`4`, `[1..256]`)
+- `max_admitted_peer_requests` (`16`, `[2..1024]`)
+- `control_reserve_slots` (`4`, `[1..max_admitted_peer_requests-1]`)
+- `max_admitted_client_requests` (`8`, `[1..1024]`)
+- `max_peer_connections` (`32`, `[max_admitted_peer_requests..4096]`)
+- `max_client_connections` (`32`, `[max_admitted_client_requests..4096]`)
+- `max_snapshot_admitted_slots` (`2`, `[1..16]`)
+- `max_peer_admitted_bytes` (`max(33554432, max_ordinary_frame_bytes + max_snapshot_frame_bytes)`, `[max_ordinary_frame_bytes+max_snapshot_frame_bytes..536870912]`)

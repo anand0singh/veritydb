@@ -10,11 +10,11 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-004](ADR-004.md) | Deterministic Bounded Transactions and Evaluation Semantics | Accepted | Phase 01 / 04 |
 | [ADR-005](ADR-005.md) | Explicit Canonical Binary Command Format (`VDBC` v1) and SHA-256 Fingerprint | Accepted | Phase 01 |
 | [ADR-006](ADR-006.md) | Durable Session Identities and Strict Sequential Request Admission | Accepted | Phase 01 / 08 |
-| [ADR-007](ADR-007.md) | Storage and Durability Authority Separation (Local Journal vs. Raft Log) | Proposed (normative contract) | Phase 02 / 06 |
+| [ADR-007](ADR-007.md) | Storage and Durability Authority Separation (Local Journal vs. Raft Log) | Accepted | Phase 02 / 06 |
 | [ADR-008](ADR-008.md) | Strong Read Fences via Quorum-Committed Read Barriers | Proposed (normative baseline) | Phase 09 |
 | [ADR-009](ADR-009.md) | Recovery Snapshots, History Retention, and Gated Log Compaction | Proposed (normative contract) | Phase 10 / 11 |
 | [ADR-010](ADR-010.md) | Strict Configuration Schema, Semantic vs. Operational Limits | Accepted | Phase 01 |
-| [ADR-011](ADR-011.md) | Transport Boundary and Bounded Peer/Client RPC Adapters | Proposed | Phase 05 / 12 |
+| [ADR-011](ADR-011.md) | Transport Boundary and Bounded Peer/Client RPC Adapters | Accepted (Phase 05) | Phase 05 / 12 |
 | [ADR-012](ADR-012.md) | Deterministic Testability, Independent Oracles, and Fault Isolation | Accepted | Phase 01+ |
 | [ADR-013](ADR-013.md) | Single Append-Only `local.wal` as Sole Local Recovery Authority | Accepted | Phase 02 |
 | [ADR-014](ADR-014.md) | Physical Journal Format (`VDBLOC01` / `VL01`) and Castagnoli CRC32C | Accepted | Phase 02 |
@@ -36,3 +36,10 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-030](ADR-030.md) | `MUTATION_VERSION_EQUAL` Tombstone Absence and Version-Zero Policy | Accepted | Phase 04 |
 | [ADR-031](ADR-031.md) | Bounded Incremental Incomplete-Tail Classifier for `VDBC` Transaction Frames | Accepted | Phase 04 |
 | [ADR-032](ADR-032.md) | Single-Writer Transaction Preparation, Cancellation Boundary, and Atomic Publication | Accepted | Phase 04 |
+| [ADR-033](ADR-033.md) | Shared Pure OS Durability Layer (`internal/fsutil`) for Phase 06 Storage Isolation | Accepted | Phase 06 |
+| [ADR-034](ADR-034.md) | Consensus Store Binary Grammars (`VDBRID01`, `VDBRHS01`, `VDBRMF01`, `VDBRLG01`) | Accepted | Phase 06 |
+| [ADR-035](ADR-035.md) | Atomic Hard State, Generation-Manifest Log Replacement, and Sticky Store Poisoning | Accepted | Phase 06 |
+| [ADR-036](ADR-036.md) | Single-Owner `raft.Engine` Transition Machine Separated from Runtime IO | Accepted | Phase 06 |
+| [ADR-037](ADR-037.md) | Timer Generations, Prioritized Fair Queues, and Per-Peer Replication Serialization | Accepted | Phase 06 |
+| [ADR-038](ADR-038.md) | Current-Term Quorum Commitment, Leadership No-op, and Volatile Commit Reconstruction | Accepted | Phase 06 |
+| [ADR-039](ADR-039.md) | Ordered Commit-Only Consumer Seam and Isolated Consensus Fixture Binary (`verityraftfixd`) | Accepted | Phase 06 |

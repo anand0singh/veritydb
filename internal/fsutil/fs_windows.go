@@ -1,6 +1,6 @@
 //go:build windows
 
-package journal
+package fsutil
 
 import (
 	"errors"
@@ -255,7 +255,7 @@ func (OSFS) AcquireLock(lockPath string, allowCreate bool) (LockHandle, error) {
 func (OSFS) OpenFile(path string, flag int, perm os.FileMode) (File, error) {
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.Mode().IsRegular() {
-			return nil, model.NewError(model.ErrInvalidConfig, model.CategoryConfig, "file", "journal file must be a regular non-symlink file")
+			return nil, model.NewError(model.ErrInvalidConfig, model.CategoryConfig, "file", "file must be a regular non-symlink file")
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, model.WrapError(model.ErrIO, model.CategoryStorage, "file", "failed inspecting file", err)
@@ -339,7 +339,7 @@ func (OSFS) OpenFile(path string, flag int, perm os.FileMode) (File, error) {
 
 func (OSFS) RenameNoReplace(oldPath, newPath string) error {
 	if _, err := os.Lstat(newPath); err == nil {
-		return model.NewError(model.ErrAlreadyExists, model.CategoryStorage, "rename", "target journal already exists")
+		return model.NewError(model.ErrAlreadyExists, model.CategoryStorage, "rename", "target file already exists")
 	} else if !os.IsNotExist(err) {
 		return model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "rename", "failed checking target before rename", err)
 	}
@@ -351,11 +351,10 @@ func (OSFS) RenameNoReplace(oldPath, newPath string) error {
 	if err != nil {
 		return model.WrapError(model.ErrInvalidConfig, model.CategoryConfig, "rename", "invalid target path", err)
 	}
-	// Flags = 0 (without MOVEFILE_REPLACE_EXISTING) fails atomically if newPath already exists.
 	r1, _, moveErr := procMoveFileExW.Call(uintptr(unsafe.Pointer(oldP)), uintptr(unsafe.Pointer(newP)), 0)
 	if r1 == 0 {
 		if errors.Is(moveErr, syscall.ERROR_ALREADY_EXISTS) || errors.Is(moveErr, syscall.ERROR_FILE_EXISTS) {
-			return model.WrapError(model.ErrAlreadyExists, model.CategoryStorage, "rename", "target journal already exists", moveErr)
+			return model.WrapError(model.ErrAlreadyExists, model.CategoryStorage, "rename", "target file already exists", moveErr)
 		}
 		return model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "rename", "atomic MoveFileExW failed", moveErr)
 	}
@@ -392,6 +391,23 @@ func (OSFS) RenameReplace(oldPath, newPath string) error {
 	r1, _, moveErr := procMoveFileExW.Call(uintptr(unsafe.Pointer(oldP)), uintptr(unsafe.Pointer(newP)), uintptr(winMovefileReplaceExisting))
 	if r1 == 0 {
 		return model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "rename", "atomic MoveFileExW replace failed", moveErr)
+	}
+	return nil
+}
+
+func (OSFS) Remove(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return model.WrapError(model.ErrNotFound, model.CategoryStorage, "remove", "target file missing", err)
+		}
+		return model.WrapError(model.ErrIO, model.CategoryStorage, "remove", "failed inspecting file before remove", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeIrregular != 0 || !info.Mode().IsRegular() {
+		return model.NewError(model.ErrInvalidConfig, model.CategoryConfig, "remove", "refusing to remove symlink, reparse point, or non-regular path")
+	}
+	if err := os.Remove(path); err != nil {
+		return model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "remove", "failed removing regular file", err)
 	}
 	return nil
 }

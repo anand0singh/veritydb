@@ -1,4 +1,4 @@
-.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04
+.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes
 
 build:
 	go build ./cmd/verityd ./cmd/verityctl ./cmd/veritycluster
@@ -36,3 +36,21 @@ verify-phase-03:
 
 verify-phase-04:
 	go run ./scripts/phase04
+
+verify-transport-scenarios:
+	go run ./scripts/phase05 --mode scenarios
+
+verify-transport-processes:
+	go run ./scripts/phase05 --mode processes
+
+verify-phase-05:
+	go run ./scripts/phase05 --mode all
+
+verify-phase-06:
+	go run ./scripts/phase06 --mode all
+
+verify-raft-scenarios:
+	go test -v -count=1 ./internal/testkit/raftsim
+
+verify-raft-processes:
+	go test -v -count=1 ./tests -run TestP06

@@ -323,3 +323,32 @@ func cloneNonNilBytes(src []byte) []byte {
 	copy(out, src)
 	return out
 }
+
+// MaxNodeIDBytes is the maximum canonical length of a static voting member NodeID.
+const MaxNodeIDBytes = 64
+
+// ValidateNodeID enforces the canonical Phase 01 node identifier grammar:
+// 1..64 ASCII bytes starting with [a-z0-9] followed by [a-z0-9_-].
+func ValidateNodeID(id string) error {
+	if len(id) < 1 || len(id) > MaxNodeIDBytes {
+		return FormatCodedError(ErrInvalidConfig, CategoryConfig, "node_id",
+			"node_id length must be 1..%d, got %d", MaxNodeIDBytes, len(id))
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isLower := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLower && !isDigit {
+				return NewError(ErrInvalidConfig, CategoryConfig, "node_id",
+					"node_id must begin with [a-z0-9]")
+			}
+			continue
+		}
+		if !isLower && !isDigit && c != '-' && c != '_' {
+			return NewError(ErrInvalidConfig, CategoryConfig, "node_id",
+				"node_id must contain only [a-z0-9_-]")
+		}
+	}
+	return nil
+}

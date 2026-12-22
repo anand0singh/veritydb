@@ -1,6 +1,7 @@
 // Command verityd is the VerityDB node daemon entry point.
-// In Phase 01, only local version, capability disclosure, and nonmutating static
-// config validation are supported; serving a database node is refused honestly.
+// In Phase 05, transport-only mode (verityd transport --config PATH --node ID) and
+// Phase 01 version, capability disclosure, and static config check are supported;
+// full database serving (serve/start/status) remains refused with ERR_NOT_IMPLEMENTED.
 package main
 
 import (
@@ -34,10 +35,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCapabilities(args[1:], stdout, stderr)
 	case "config":
 		return runConfig(args[1:], stdout, stderr)
+	case "transport":
+		return runTransport(args[1:], stdout, stderr)
+	case "consensus":
+		return runConsensus(args[1:], stdout, stderr)
 	case "serve", "start", "status":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityd %q is not implemented in %s (storage and consensus are deferred to Phases 02-07)", args[0], protocol.PhaseIdentifier))
+			"verityd %q is not implemented in %s (storage and state-machine serving are deferred to Phases 07-12)", args[0], protocol.PhaseIdentifier))
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -46,14 +51,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `verityd (VerityDB Phase 01 Foundation)
+	fmt.Fprintln(w, `verityd (VerityDB Phase 06 Consensus-Only Foundation)
 
 Supported commands:
-  version [--json]                               Show build and phase identifier
-  capabilities [--json]                          Disclose supported and unsupported capabilities
-  config check --file <path> [--node <id>] [--json]  Validate static cluster configuration (nonmutating)
+  version [--json]                                       Show build and phase identifier
+  capabilities [--json]                                  Disclose supported and unsupported capabilities
+  config check --file <path> [--node <id>] [--json]      Validate static cluster configuration (nonmutating)
+  transport --config <path> --node <id> [--json]         Start bounded peer/client transport listeners (transport-only; no consensus/writes)
+  consensus init --config <path> --node <id> [--json]    Explicitly initialize empty consensus directory under exclusive lock
+  consensus verify --config <path> --node <id> [--json]  Read-only integrity check of initialized consensus directory
+  consensus run --config <path> --node <id> [--json]     Start consensus-only Raft peer & status runtime (no KV writes/reads)
 
-Unsupported in Phase 01 (exits 1 with ERR_NOT_IMPLEMENTED):
+Unsupported full-node commands (exits 1 with ERR_NOT_IMPLEMENTED):
   serve, start, status`)
 }
 
@@ -108,15 +117,17 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"version",
 			"capabilities",
 			"config check",
+			"transport (transport-only)",
+			"consensus init",
+			"consensus verify",
+			"consensus run (consensus-only)",
 		},
 		UnsupportedCapabilities: []string{
-			"persistent-journal (Phase 02)",
-			"mvcc-snapshot-reads (Phase 03)",
-			"transaction-execution (Phase 04)",
-			"raft-consensus (Phase 06)",
-			"replicated-state-machine (Phase 07-08)",
-			"linearizable-reads (Phase 09)",
+			"replicated-state-machine (Phase 07)",
+			"durable-session-dedup (Phase 08)",
+			"linearizable-read-barriers (Phase 09)",
 			"snapshot-compaction (Phase 10-11)",
+			"cluster-launcher (Phase 12)",
 		},
 	}
 	if *jsonOut {

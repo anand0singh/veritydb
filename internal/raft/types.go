@@ -1,0 +1,215 @@
+// Package raft implements VerityDB's Phase 06 crash-recoverable, three-voter
+// Raft consensus engine (Engine state machine, single-owner Node runtime, pure
+// quorum/freshness/conflict helpers, and ordered commit-only consumer feed).
+package raft
+
+import (
+	"veritydb/internal/config"
+	"veritydb/internal/raftstore"
+	"veritydb/internal/transport"
+	"veritydb/internal/transport/wire"
+)
+
+// Role identifies the transient protocol role of a Raft node incarnation.
+type Role string
+
+const (
+	RoleFollower  Role = "FOLLOWER"
+	RoleCandidate Role = "CANDIDATE"
+	RoleLeader    Role = "LEADER"
+)
+
+// ConsensusStore abstracts durable hard state and generation-selected log storage
+// implemented by *raftstore.Store (OSFS or ModeledFS).
+type ConsensusStore interface {
+	HardState() raftstore.HardState
+	BasePos() raftstore.LogPos
+	LastPos() raftstore.LogPos
+	TermAt(index uint64) (uint64, bool)
+	FirstIndexOfTerm(term uint64) (uint64, bool)
+	LastIndexOfTerm(term uint64) (uint64, bool)
+	EntryAt(index uint64) (wire.LogEntry, bool)
+	SliceFrom(startIndex uint64, maxCount, maxPayloadBytes int) ([]wire.LogEntry, error)
+	PlanAppendReconciliation(commitIndex, leaderTerm, prevIndex, prevTerm uint64, incoming []wire.LogEntry) (raftstore.ReconcilePlan, error)
+	UpdateHardState(term uint64, votedFor string) error
+	AppendEntries(entries []wire.LogEntry) error
+	ReplaceSuffix(conflictIndex uint64, entries []wire.LogEntry) error
+	Healthy() error
+}
+
+// EngineConfig configures deterministic consensus behavior and resource caps.
+type EngineConfig struct {
+	Cluster            config.ClusterConfig
+	LocalNodeID        string
+	Incarnation        uint64
+	RandSeed           uint64 // Nonzero deterministic/entropy seed isolated to this Engine instance.
+	ElectionMinTicks   uint64 // Minimum randomized election timeout in engine clock units.
+	ElectionMaxTicks   uint64 // Exclusive maximum election timeout (> ElectionMinTicks).
+	HeartbeatTicks     uint64 // Periodic leader heartbeat interval in engine clock units.
+	RetryTicks         uint64 // Bounded transport backoff interval before retrying peer RPC.
+	MaxEntriesPerBatch int    // 0 -> cfg.Transport.MaxAppendEntries; 1 permitted for counterexample tests.
+	MaxPendingWaiters  int    // Default 128.
+	ConsumerAttached   bool
+	ConsumerMode       string // e.g. "transcript" or "ConsensusOnly"
+	AllowNoConsumer    bool   // If true, consensus commits without halting when no consumer is attached.
+}
+
+// AttemptKey uniquely identifies an active outbound peer RPC within one node incarnation.
+type AttemptKey struct {
+	AttemptID  uint64
+	TargetPeer string
+	Method     wire.Method
+	Generation uint64
+}
+
+// OutboundRPC represents an immutable network request emitted cleanly after required persistence.
+type OutboundRPC struct {
+	AttemptID    uint64
+	TargetPeer   string
+	Method       wire.Method
+	Caller       transport.CallerContext
+	Payload      wire.Payload
+	Term         uint64
+	Generation   uint64
+	PrevLogIndex uint64
+	EntryCount   int
+	CoveredEnd   uint64
+}
+
+// TimerSchedule describes a new deadline generation requested by Engine.
+type TimerSchedule struct {
+	Kind     string // "election" or "heartbeat"
+	TimerGen uint64
+	Deadline uint64
+}
+
+// ProposalToken identifies an admitted log entry by exact incarnation, term, index, and SHA-256 digest.
+type ProposalToken struct {
+	Incarnation   uint64   `json:"incarnation"`
+	Term          uint64   `json:"term"`
+	Index         uint64   `json:"index"`
+	CommandSHA256 [32]byte `json:"command_sha256"`
+}
+
+// ProposalOutcomeKind classifies the resolution of a diagnostic proposal waiter.
+type ProposalOutcomeKind string
+
+const (
+	ProposalCommitted ProposalOutcomeKind = "COMMITTED_LOG_ENTRY"
+	ProposalUnknown   ProposalOutcomeKind = "UNKNOWN_OUTCOME"
+	ProposalRejected  ProposalOutcomeKind = "REJECTED"
+)
+
+// ProposalResult represents the terminal notification delivered to a diagnostic waiter.
+type ProposalResult struct {
+	Token   ProposalToken
+	Outcome ProposalOutcomeKind
+	Err     error
+}
+
+// WaiterResolution is emitted by Engine when a registered waiter resolves.
+type WaiterResolution struct {
+	WaiterID uint64
+	Result   ProposalResult
+}
+
+// CommitRecord represents one contiguous committed log entry offered to the downstream consumer.
+// Payload is an owned deep copy (nil for EntryKindNoop).
+type CommitRecord struct {
+	Incarnation   uint64
+	Index         uint64
+	Term          uint64
+	Kind          wire.EntryKind
+	Payload       []byte
+	PayloadSHA256 [32]byte
+}
+
+// PeerStatus summarizes read-only per-peer replication cursors owned by Engine.
+type PeerStatus struct {
+	NodeID          string `json:"node_id"`
+	NextIndex       uint64 `json:"next_index"`
+	MatchIndex      uint64 `json:"match_index"`
+	Inflight        bool   `json:"inflight"`
+	ActiveAttemptID uint64 `json:"active_attempt_id,omitempty"`
+	RetryDue        uint64 `json:"retry_due,omitempty"`
+	Contradicted    bool   `json:"contradicted,omitempty"`
+	ConsecutiveErrs uint64 `json:"consecutive_errs,omitempty"`
+}
+
+// DiagEventKind names bounded structured consensus trace/log events.
+type DiagEventKind string
+
+const (
+	DiagProcessStarted    DiagEventKind = "process_started"
+	DiagProcessStopped    DiagEventKind = "process_stopped"
+	DiagTermPersisted     DiagEventKind = "term_persisted"
+	DiagVoteGranted       DiagEventKind = "vote_granted"
+	DiagElectionStarted   DiagEventKind = "election_started"
+	DiagLeaderElected     DiagEventKind = "leader_elected"
+	DiagEntrySynced       DiagEventKind = "entry_synced"
+	DiagSuffixSelected    DiagEventKind = "suffix_selected"
+	DiagAppendVerified    DiagEventKind = "append_verified"
+	DiagMatchAdvanced     DiagEventKind = "match_advanced"
+	DiagCommitAdvanced    DiagEventKind = "commit_advanced"
+	DiagConsumerCompleted DiagEventKind = "consumer_completed"
+	DiagStepDown          DiagEventKind = "step_down"
+	DiagStorageUnhealthy  DiagEventKind = "storage_unhealthy"
+)
+
+// DiagEvent captures bounded structural metadata (never raw command secrets or balances).
+type DiagEvent struct {
+	Seq         uint64        `json:"seq"`
+	Time        uint64        `json:"time"`
+	NodeID      string        `json:"node_id"`
+	Incarnation uint64        `json:"incarnation"`
+	Kind        DiagEventKind `json:"kind"`
+	Term        uint64        `json:"term,omitempty"`
+	Index       uint64        `json:"index,omitempty"`
+	Peer        string        `json:"peer,omitempty"`
+	DigestHex   string        `json:"digest_hex,omitempty"`
+	Detail      string        `json:"detail,omitempty"`
+}
+
+// Effects holds all side effects produced by a single Engine transition after persistence succeeds.
+type Effects struct {
+	SendRPCs         []OutboundRPC
+	CancelElection   []AttemptKey
+	CancelLeader     bool
+	NewElectionTimer *TimerSchedule
+	NewHeartbeatDue  *uint64
+	ResolvedWaiters  []WaiterResolution
+	WakeConsumer     bool
+	Events           []DiagEvent
+}
+
+// EngineStatus is an immutable owner-synchronized snapshot of consensus runtime state.
+type EngineStatus struct {
+	ClusterID                 string       `json:"cluster_id"`
+	NodeID                    string       `json:"node_id"`
+	Incarnation               uint64       `json:"incarnation"`
+	Healthy                   bool         `json:"healthy"`
+	UnhealthyReason           string       `json:"unhealthy_reason,omitempty"`
+	Role                      Role         `json:"role"`
+	CurrentTerm               uint64       `json:"current_term"`
+	VotedFor                  string       `json:"voted_for,omitempty"`
+	LeaderHint                string       `json:"leader_hint,omitempty"`
+	LeaderHintTerm            uint64       `json:"leader_hint_term,omitempty"`
+	BaseIndex                 uint64       `json:"base_index"`
+	BaseTerm                  uint64       `json:"base_term"`
+	LastLogIndex              uint64       `json:"last_log_index"`
+	LastLogTerm               uint64       `json:"last_log_term"`
+	CommitIndex               uint64       `json:"commit_index"`
+	ConsumedIndex             uint64       `json:"consumed_index"`
+	CurrentTermEntryCommitted bool         `json:"current_term_entry_committed"`
+	TimerGen                  uint64       `json:"timer_gen"`
+	ElectionGen               uint64       `json:"election_gen"`
+	LeaderGen                 uint64       `json:"leader_gen"`
+	VotesGranted              []string     `json:"votes_granted,omitempty"`
+	Peers                     []PeerStatus `json:"peers"`
+	PendingWaiters            int          `json:"pending_waiters"`
+	ConsumerAttached          bool         `json:"consumer_attached"`
+	ConsumerMode              string       `json:"consumer_mode"`
+	ConsumerFailed            bool         `json:"consumer_failed,omitempty"`
+	EventSeq                  uint64       `json:"event_seq"`
+	ObservedAt                uint64       `json:"observed_at"`
+}

@@ -1,5 +1,5 @@
 //go:build linux && amd64
 
-package journal
+package fsutil
 
 const sysRenameat2 = 316

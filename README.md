@@ -1,58 +1,64 @@
-# veritydb
+# VerityDB (FTTDB-MASTER-01) — Through Phase 06 (Raft Consensus & Quorum Commitment)
 
-Crash-safe transactional KV engine in Go. Because *"we'll just `fsync` a map later"* is how postmortems are born.
+VerityDB is a crash-recoverable, stdlib-only Go fault-tolerant transactional key-value store being built strictly phase-by-phase under `FTTDB-MASTER-01`.
 
-Currently at **Phase 04** (`FTTDB-P04-01`) — single-node durable MVCC + atomic multi-key transactions. Distributed Raft, peer gossip, and cluster smoke are next in line.
-
----
-
-## What Actually Works Right Now
-
-- **No-nonsense binary WAL (`VDBLOC02` / `VL02`):** CRC32C-guarded frames, OS file locking (`LOCK`), strict legacy `VL01`-before-`VL02` ordering, and bounded prefix tail classification that refuses to silently swallow corruption. Existing `v1` stores keep working and only upgrade when you explicitly run `local upgrade` — no ambush migrations on boot.
-- **Immutable MVCC timelines (`internal/storage/mvcc`):** Copy-on-write per-key version histories from `0..applied`, tombstones, binary keys, and empty values without confusing `"zero bytes"` with `"never existed"`. Pinned `ReadView`s never block writers.
-- **Atomic multi-key transactions (`internal/transaction`):** Ordered predicates (`EXISTS`, `ABSENT`, `VALUE_EQUAL`, `MUTATION_VERSION_EQUAL`, `INTEGER_AT_LEAST`, `INTEGER_EQUAL`) + checked `int64` mutations (`PUT`, `DELETE`, `ADD_INT64`) against one frozen root. Either the whole batch commits at one version, or it deterministically rejects (`exit 3`) with zero partial debits.
-- **Paranoid CLI & JSON ingress (`verityctl`):** Duplicate keys, uppercase tag hacks (`"CLIENT_ID"`), explicit `null`s, trailing tokens, leading-zero numbers (`"-00"`, `"01"`), and CR/LF base64 get bounced (`exit 2`) before ever touching the store directory.
-- **Adversarial & crash verified:** Checked against an independent `math/big` oracle, `ModeledFS` fault injection, fuzzers, and real OS process kills mid-append, mid-sync, post-publish, and across every `UpgradeLocal` stage.
-
-## What It Deliberately Does NOT Do (Yet)
-
-- **No request deduplication until Phase 08:** Re-submitting the same `(client_id, sequence)` executes again (`not_deduplicated_phase04: true`). Handle retry math carefully if `stdout` drops after commit (`exit 1`).
-- **No networking or Raft yet:** `verityd serve` and `veritycluster up` honestly return `ERR_NOT_IMPLEMENTED`. Local reads are single-node WAL barriers, not distributed quorum magic.
-- **Zero compaction until Phase 11:** Every version stays on disk and in RAM. Storage is cheap; debugging missing history isn't.
-- **Honest gate badge (`NO-GO` on Windows):** Builds, vet (including `GOOS=linux` cross-vet), CLI workflows, oracle equivalence, benchmarks, and crash matrices pass on Windows/NTFS, while `-race` is `BLOCKED` without `cgo`/`gcc`. No fake green badges until Linux `cgo` signs off.
+**Active Stage:** Phase 06 (`FTTDB-P06-01`, `phase-06`, `0.6.0-raft`, Go `1.27.1`, zero external module dependencies).
 
 ---
 
-## Quick Start
+## Implemented Capabilities (Phases 01–06)
+
+1. **Phase 01 — Protocol Core, Static Config & Errors (`internal/config`, `internal/model`, `pkg/protocol`):**
+   - Static 3-voter cluster configuration validation (`cluster.local.example.json`), canonical `VDBC` command binary encoding/decoding, typed error/reason codes, and `verityctl model inspect`.
+2. **Phase 02 — Local Durable WAL Journal (`internal/storage`, `internal/storage/journal`, `internal/fsutil`):**
+   - Exclusive directory `LOCK`, crash-safe write/sync/repair WAL storage, OS filesystem durability adapters (`LockFileEx`/`FlushFileBuffers`/`MoveFileExW` on Windows; `flock`/`fsync(dirfd)`/`renameat2` on Linux), and `ModeledFS` crash-cut simulation (`verityctl local init|put|get|delete|status|verify`).
+3. **Phase 03 — Immutable Multi-Version MVCC Engine (`internal/storage/mvcc`):**
+   - Copy-on-write immutable versioned KV histories, consistent `ReadView` / `--at-version` snapshots, `get-many`, and deterministic `VDB-HISTORY-01` exports (`verityctl local export --history`).
+4. **Phase 04 — Atomic Local Transactions & WAL v1->v2 Upgrade (`internal/transaction`):**
+   - Atomic multi-key assertions + checked 64-bit arithmetic deltas, `VL02` transaction frames, durable business-rejection journaling, and crash-safe explicit `verityctl local upgrade` (`v1 -> v2`).
+5. **Phase 05 — Peer Wire Framing, HTTP Peer Transport & Fault Simulator (`internal/transport/...`, `internal/server`):**
+   - Length-prefixed binary `VDBRPC01` envelopes, bounded connection/admission/memory budgets, asymmetric timeout & `DeliveryUncertain` propagation, `verityd transport`, and deterministic `transport/sim` trace replay.
+6. **Phase 06 — Raft Consensus Store, Single-Owner Runtime & Deterministic Oracle (`internal/raftstore`, `internal/raft`, `internal/testkit/raftsim`, `internal/testkit/raftfix`):**
+   - Isolated generation-manifested consensus storage (`identity.bin`, `hardstate.bin`, `raft-manifest.bin`, `raft-log-<gen>.bin`, `LOCK`) with strict hard-state & suffix-replacement durability ordering and clean separation from Phase 04 `local.wal`.
+   - Single-owner deterministic Raft state machine (`raft.Engine`) and concurrent live runtime (`raft.Node` + `server.ConsensusRuntime`) with current-term-only commit advancement (`ComputeMajorityCommit`), decoupled asynchronous commit consumer ordering, and `verityd consensus init|verify|run`.
+   - Independent safety/progress `RaftOracle` (`P06-INV-01..24`) verifying 120 fault schedules + Section 9.3 earlier-term commit counterexample + real OS multi-process crash/partition suite (`verityraftfixd` & `verityd`).
+
+---
+
+## Honest Phase 06 Capability Boundaries
+
+The following capabilities are **intentionally unimplemented** until Phases 07–15 and fail closed (`501 ERR_NOT_IMPLEMENTED`, `503 STATE_MACHINE_NOT_IMPLEMENTED`, or exit code `1`):
+- `verityd` public `/v1/transactions` & `/v1/read` (`501`), `/health/ready` (`503 STATE_MACHINE_NOT_IMPLEMENTED`) — Phases 07–09.
+- `verityctl` distributed client routing/transactions (`put`, `get`, `txn`, `transfer`, `init-session`, `status`, `resume`) — Phases 07–12 (`verityctl local ...` remains local single-node KV only).
+- `veritycluster` multi-process cluster launcher/controller (`init`, `up`, `leader`, etc.) — Phase 12 (`config check` supported).
+- `MethodInstallSnapshot` (`StatusUnsupportedCapability`) & log compaction (`BaseIndex == 0` required on `Open`) — Phases 10–11.
+
+---
+
+## Common Commands
 
 ```sh
-# Format, vet, and run the full test + crash/oracle suite
-make fmt-check vet test
+# Format check, static vet, and full test suite
+gofmt -l .
+go vet ./...
+go test -count=1 ./...
 
-# Full Phase 04 verification gate (CLI smokes, fuzzing, benchmarks, coverage, manifest)
-make verify-phase-04
+# Consensus CLI & static config validation
+go run ./cmd/verityd config check --file configs/cluster.local.example.json --node node-1 --json
+go run ./cmd/verityd consensus init --config configs/cluster.local.example.json --node node-1 --data-dir ./tmp-n1 --json
+go run ./cmd/verityd consensus verify --config configs/cluster.local.example.json --node node-1 --data-dir ./tmp-n1 --json
+
+# Phase verification suites (writes evidence manifests under artifacts/phase-0X/)
+go run ./scripts/verify_phase_01.go
+go run ./scripts/phase02
+go run ./scripts/phase03
+go run ./scripts/phase04
+go run ./scripts/phase05 --mode all
+go run ./scripts/phase06 --mode all
+
+# Authoritative Linux race + POSIX gate (on cgo-capable Linux host)
+go test -race -count=1 ./...
+go run ./scripts/phase06 --mode all
 ```
 
-Run a guarded balance transfer (`acct/A: 1000 -> 875`, `acct/B: 300 -> 425`) locally:
-
-```sh
-go build -o verityctl ./cmd/verityctl
-
-./verityctl local init --dir ./txndemo --json
-./verityctl local put --dir ./txndemo --key acct/A --value-b64 AAAAAAAAA+g= --json
-./verityctl local put --dir ./txndemo --key acct/B --value-b64 AAAAAAAAASw= --json
-./verityctl local txn --dir ./txndemo --file configs/transactions/transfer.example.json --json
-./verityctl local get-many --dir ./txndemo --key acct/A --key acct/B --json
-./verityctl local verify --dir ./txndemo --json
-```
-
-JSON txns expect exact lowercase keys (`client_id`, base-10 string `sequence`, `assertions`, `mutations`) and exit `0` on commit, `3` on deterministic business rejection, `2` on invalid input/structure, and `1` on lock/storage/delivery errors. Sample payloads live in [`configs/transactions/`](configs/transactions/transfer.example.json).
-
----
-
-## Architecture & Evidence
-
-- **Phase 04 Report:** [docs/phases/phase-04-report.md](docs/phases/phase-04-report.md) ([Phase 01](docs/phases/phase-01-report.md), [02](docs/phases/phase-02-report.md), [03](docs/phases/phase-03-report.md))
-- **Architecture & Decisions:** [docs/architecture.md](docs/architecture.md) · [ADRs (`ADR-001`..`ADR-032`)](docs/adr/README.md)
-- **Specs:** [transactions](docs/spec/transactions.md) · [mvcc](docs/spec/mvcc.md) · [local-journal](docs/spec/local-journal.md) · [local-storage](docs/spec/local-storage.md) · [errors](docs/spec/errors.md) · [fault-model](docs/spec/fault-model.md) · [proof-obligations](docs/spec/proof-obligations.md)
-- **Traceability:** [docs/requirements.md](docs/requirements.md) · [docs/requirements.json](docs/requirements.json)
+*(Note: `Makefile` targets `verify-phase-01` through `verify-phase-06`, `verify-transport-scenarios`, `verify-transport-processes`, `verify-raft-scenarios`, and `verify-raft-processes` wrap these entry points.)*

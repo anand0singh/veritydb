@@ -1,5 +1,5 @@
 //go:build linux && arm
 
-package journal
+package fsutil
 
 const sysRenameat2 = 382

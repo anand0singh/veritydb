@@ -49,7 +49,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "init-session", "txn", "put", "get", "get-many", "delete", "add", "transfer", "status", "resume":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityctl %q is not implemented in %s (distributed cluster, transactions, and sessions are deferred to Phases 04-12)", args[0], protocol.PhaseIdentifier))
+			"verityctl %q is not implemented in %s (client cluster routing, RSM execution, and durable sessions are deferred to Phases 07-12; use verityctl local or verityd consensus)", args[0], protocol.PhaseIdentifier))
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -58,11 +58,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `verityctl (VerityDB Phase 04 Single-Node Local Transactional KV Store)
+	fmt.Fprintln(w, `verityctl (VerityDB Single-Node Local Transactional KV Store & Diagnostic CLI)
 
 Note: Local "snapshots" / read views are in-memory immutable boundaries over local.wal
 only; they are NOT durable recovery snapshots, compaction checkpoints, or distributed
-linearizable cluster reads. Phase 04 validates/persists (client_id, sequence) in WAL
+linearizable cluster reads. Local mode validates/persists (client_id, sequence) in WAL
 frames but does NOT deduplicate repeated submissions (Phase 08).
 
 Supported commands:
@@ -154,8 +154,8 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 		},
 		UnsupportedCapabilities: []string{
 			"durable-session-dedup-and-exactly-once-retry (Phase 08; local client_id+sequence NOT deduplicated)",
-			"distributed-transport (Phase 05)",
-			"raft-consensus (Phase 06)",
+			"distributed-transport-client-forwarding (peer transport lives in verityd transport; client routing Phase 07-12)",
+			"client-raft-consensus-submission (peer-only consensus lives in verityd consensus; client cluster execution Phase 07)",
 			"replicated-state-machine (Phase 07)",
 			"linearizable-read-barriers (Phase 09)",
 			"recovery-snapshots-and-compaction (Phase 10-11)",

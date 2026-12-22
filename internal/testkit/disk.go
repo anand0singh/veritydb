@@ -88,6 +88,7 @@ type ModeledFS struct {
 	OpenFileHooks               map[string][]error // path or "*" -> errors
 	RenameErrs                  []error
 	RenameReplaceErrs           []error
+	RemoveErrs                  []error
 	PromotePendingRenameOnCrash bool               // Models directory entry becoming durable before explicit SyncDir completes
 	SyncDirHooks                map[string][]error // dir or "*" -> errors
 	WriteQueue                  []WriteBehavior
@@ -674,6 +675,40 @@ func (m *ModeledFS) RenameReplace(oldPath, newPath string) error {
 	m.files[newClean] = f
 	delete(m.files, oldClean)
 	m.record(DiskOp{Kind: "RenameReplace", Path: newClean})
+	return nil
+}
+
+func (m *ModeledFS) Remove(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clean := modeledAbs(path)
+	if err, ok := popErr(&m.RemoveErrs); ok && err != nil {
+		m.record(DiskOp{Kind: "Remove", Path: clean, Err: err})
+		return err
+	}
+	if d, isDir := m.dirs[clean]; isDir && d != nil {
+		err := model.NewError(model.ErrInvalidConfig, model.CategoryConfig, "remove", "refusing to remove directory")
+		m.record(DiskOp{Kind: "Remove", Path: clean, Err: err})
+		return err
+	}
+	f, exists := m.files[clean]
+	if !exists {
+		err := model.NewError(model.ErrNotFound, model.CategoryStorage, "remove", "target file missing")
+		m.record(DiskOp{Kind: "Remove", Path: clean, Err: err})
+		return err
+	}
+	if f.symlink || f.nonRegular {
+		err := model.NewError(model.ErrInvalidConfig, model.CategoryConfig, "remove", "refusing to remove symlink or non-regular file")
+		m.record(DiskOp{Kind: "Remove", Path: clean, Err: err})
+		return err
+	}
+	parent := filepath.Dir(clean)
+	if pd, pok := m.dirs[parent]; pok {
+		delete(pd.visibleChildren, filepath.Base(clean))
+		delete(pd.visibleInodes, filepath.Base(clean))
+	}
+	delete(m.files, clean)
+	m.record(DiskOp{Kind: "Remove", Path: clean})
 	return nil
 }
 

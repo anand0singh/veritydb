@@ -1,6 +1,6 @@
 // Command veritycluster is the VerityDB cluster launcher and lifecycle controller.
-// In Phase 01, only version, capability disclosure, and nonmutating static
-// cluster configuration checks are supported; lifecycle actions fail honestly.
+// Currently only version, capability disclosure, and nonmutating static cluster
+// configuration checks are supported; lifecycle actions fail honestly until Phase 12.
 package main
 
 import (
@@ -46,14 +46,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `veritycluster (VerityDB Phase 01 Foundation)
+	fmt.Fprintln(w, `veritycluster (VerityDB Cluster Orchestrator — Static Config Check Only)
 
 Supported commands:
   version [--json]                  Show build and phase identifier
   capabilities [--json]             Disclose supported and unsupported capabilities
   config check --file <path> [--json]  Validate static 3-node configuration (nonmutating)
 
-Unsupported in Phase 01 (exits 1 with ERR_NOT_IMPLEMENTED):
+Unsupported until Phase 12 (exits 1 with ERR_NOT_IMPLEMENTED):
   init, up, status, leader, stop-node, start-node, kill-node, restart-node, partition, heal, demo, down`)
 }
 

@@ -80,3 +80,17 @@ Codes active in Phase 01 vs. registered for future phases:
 | `1` | Operational failure, I/O error, lock busy (`ERR_LOCKED`), upgrade/repair required (`ERR_UPGRADE_REQUIRED`, `ERR_REPAIR_REQUIRED`), post-commit stdout delivery error, or explicitly unsupported runtime command (`ERR_NOT_IMPLEMENTED`). |
 | `2` | Usage error, invalid CLI flags, malformed/duplicate-key JSON, invalid command payload (`ERR_INVALID_COMMAND`, `ERR_LIMIT_EXCEEDED`), or invalid configuration (`ERR_INVALID_CONFIG`). |
 | `3` | Deterministic terminal business rejection (`ASSERTION_FAILED`, `KEY_ABSENT`, `INVALID_INTEGER`, `INTEGER_OVERFLOW`) from `local txn` after durable WAL commit and MVCC root publication; structured `TerminalResult` with `outcome_version` is emitted on `stdout`. |
+
+
+---
+
+## Phase 05 Transport Error Separation & Wire Status Registry
+
+Transport errors (`internal/transport.TransportError`) and `VDBRPC01` response status codes (`internal/transport/wire.StatusCode`) remain strictly disjoint from Raft domain rejections (`VoteGranted=false`, `AppendEntries.Success=false`) and Phase 04 `model.CodedError` business rejections (`ASSERTION_FAILED`, `KEY_ABSENT`, etc.):
+
+- **Wire Response Statuses (`wire.StatusCode`, HTTP 200 correlated nonzero with empty payload):**
+  - `0` `StatusOK`, `1` `StatusUnsupportedCapability`, `2` `StatusOverloaded`, `3` `StatusReceiverDeadline`, `4` `StatusInternalFailure`, `5` `StatusShuttingDown`.
+- **Client Operational Error Taxonomy (`transport.TransportErrorCode` + `DeliveryUncertain`):**
+  - Pre-send / unambiguous non-execution (`DeliveryUncertain = false`): `ErrInvalidArgument`, `ErrUnknownTarget`, `ErrSequenceExhausted`, `ErrDialFailed`, `ErrRemoteUnsupported`, `ErrOverloaded` (local admission or remote `StatusOverloaded`), pre-send `ErrCanceled` / `ErrTimeout` / `ErrClosed`.
+  - Conservative uncertain execution (`DeliveryUncertain = true`): post-send `ErrCanceled` / `ErrTimeout` / `ErrClosed`, `ErrConnFailed`, `ErrHTTPRejected`, `ErrMalformedResponse`, `ErrMismatchedResponse`, `ErrRemoteDeadline` (`StatusReceiverDeadline`), `ErrRemoteInternal` (`StatusInternalFailure` / `StatusShuttingDown`).
+  - `TransportError.Unwrap()` preserves `errors.Is(err, context.Canceled)` and `errors.Is(err, context.DeadlineExceeded)` without conflating cancellation with non-delivery on the remote peer.
