@@ -109,6 +109,7 @@ type ClientHandlerOptions struct {
 	MaxReadBudgetBytes int64
 	TxnHandler         http.HandlerFunc
 	ReadHandler        http.HandlerFunc
+	ReadV2Handler      http.HandlerFunc
 }
 
 // ClientHandler serves client health, status, and mode-appropriate transaction/read endpoints.
@@ -118,6 +119,7 @@ type ClientHandler struct {
 	statusFn func() ClientStatus
 	txnFn    http.HandlerFunc
 	readFn   http.HandlerFunc
+	readV2Fn http.HandlerFunc
 
 	mu          sync.Mutex
 	inFlight    int
@@ -156,6 +158,7 @@ func NewClientHandlerWithOptions(identity *transport.ClusterIdentity, alloc *tra
 		statusFn:      statusFn,
 		txnFn:         opts.TxnHandler,
 		readFn:        opts.ReadHandler,
+		readV2Fn:      opts.ReadV2Handler,
 		maxInFlight:   maxInFlight,
 		maxReadConc:   maxReadConc,
 		maxReadBudget: maxReadBudget,
@@ -365,7 +368,7 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"leader_admission_ready": st.LeaderAdmissionReady,
 				"quorum_proof":           false,
 				"cluster_write_ready":    false,
-				"strong_read_ready":      false,
+				"strong_read_ready":      st.StrongReadReady,
 			})
 			return
 		}
@@ -430,6 +433,22 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.handleUnsupportedRead(w, r)
+
+	case "/v2/read":
+		if r.Method != http.MethodPost {
+			writeJSONReject(w, http.StatusMethodNotAllowed, protocol.ErrorEnvelopeFrom(
+				model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "method", "POST required"),
+			))
+			return
+		}
+		if h.readV2Fn != nil {
+			h.readV2Fn(w, r)
+			return
+		}
+		writeJSON(w, http.StatusNotImplemented, protocol.ErrorEnvelopeFrom(
+			model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "read_v2",
+				"version-2 distributed read endpoint is not active in this mode"),
+		))
 
 	default:
 		// Includes /peer/* attempts sent to the client listener.

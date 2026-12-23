@@ -11,7 +11,7 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-005](ADR-005.md) | Explicit Canonical Binary Command Format (`VDBC` v1) and SHA-256 Fingerprint | Accepted | Phase 01 |
 | [ADR-006](ADR-006.md) | Durable Session Identities and Strict Sequential Request Admission | Accepted | Phase 01 / 08 |
 | [ADR-007](ADR-007.md) | Storage and Durability Authority Separation (Local Journal vs. Raft Log) | Accepted | Phase 02 / 06 |
-| [ADR-008](ADR-008.md) | Strong Read Fences via Quorum-Committed Read Barriers | Proposed (normative baseline) | Phase 09 |
+| [ADR-008](ADR-008.md) | Strong Read Fences via Quorum-Committed Read Barriers | Accepted (Phase 09) | Phase 09 |
 | [ADR-009](ADR-009.md) | Recovery Snapshots, History Retention, and Gated Log Compaction | Proposed (normative contract) | Phase 10 / 11 |
 | [ADR-010](ADR-010.md) | Strict Configuration Schema, Semantic vs. Operational Limits | Accepted | Phase 01 |
 | [ADR-011](ADR-011.md) | Transport Boundary and Bounded Peer/Client RPC Adapters | Accepted (Phase 05) | Phase 05 / 12 |
@@ -54,3 +54,9 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-048](ADR-048.md) | Canonical 90-Byte Accepted Result Codec (`VDBRES01`) vs. Carrying Decision vs. Attempt Envelope | Accepted | Phase 08 |
 | [ADR-049](ADR-049.md) | Combined Immutable Root Publication and Streaming `VDBSTA08` Logical Export | Accepted | Phase 08 |
 | [ADR-050](ADR-050.md) | Durable Client Session File (`VDBCLI08`), Stable Lock Ownership, and Explicit Local Receipt | Accepted | Phase 08 |
+| [ADR-051](ADR-051.md) | Reuse Existing Empty Internal No-op (`wire.EntryKindNoop`) for Per-Read Barriers | Accepted | Phase 09 |
+| [ADR-052](ADR-052.md) | Exact Barrier Cutoff `B` Even When Backing Root Has Advanced | Accepted | Phase 09 |
+| [ADR-053](ADR-053.md) | Conservative `min_version` Passive Waiting Without Barrier Chase Loops | Accepted | Phase 09 |
+| [ADR-054](ADR-054.md) | Conservative Role-Change Authorization Policy for Read Barriers | Accepted | Phase 09 |
+| [ADR-055](ADR-055.md) | Versioned `POST /v2/read` (Default `LINEARIZABLE`) and Preserved `/v1/read` Adapter | Accepted | Phase 09 |
+| [ADR-056](ADR-056.md) | Bounded Read Resource Limits, `VersionNotifier`, and Bounded Linearizability Checker | Accepted | Phase 09 |

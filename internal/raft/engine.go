@@ -57,6 +57,11 @@ type pendingWaiter struct {
 	token    ProposalToken
 }
 
+type pendingBarrierWaiter struct {
+	waiterID uint64
+	token    ReadBarrierToken
+}
+
 // Engine implements VerityDB's synchronous, deterministic single-owner Raft state machine.
 // Engine contains zero goroutines, zero sockets, zero mutexes, and zero wall-clock reads;
 // callers (raft.Node or the deterministic simulator) serialize all events through one owner.
@@ -96,10 +101,13 @@ type Engine struct {
 	heartbeatDue uint64
 	peers        map[string]*peerProgress
 
-	nextAttemptID uint64
-	nextWaiterID  uint64
-	waiters       map[uint64]pendingWaiter
-	eventSeq      uint64
+	nextAttemptID        uint64
+	nextWaiterID         uint64
+	waiters              map[uint64]pendingWaiter
+	nextBarrierAttemptID uint64
+	nextBarrierWaiterID  uint64
+	barrierWaiters       map[uint64]pendingBarrierWaiter
+	eventSeq             uint64
 }
 
 // NewEngine constructs an Engine initialized from an already-validated durable store in follower state.
@@ -124,6 +132,9 @@ func NewEngine(now uint64, cfg EngineConfig, store ConsensusStore) (*Engine, Eff
 	}
 	if cfg.MaxPendingWaiters <= 0 {
 		cfg.MaxPendingWaiters = 128
+	}
+	if cfg.MaxPendingBarriers <= 0 {
+		cfg.MaxPendingBarriers = 64
 	}
 	if cfg.ConsumerMode == "" {
 		if cfg.ConsumerAttached {
@@ -161,21 +172,22 @@ func NewEngine(now uint64, cfg EngineConfig, store ConsensusStore) (*Engine, Eff
 	sort.Strings(remotes)
 
 	e := &Engine{
-		cfg:          cfg,
-		store:        store,
-		rng:          newSplitMix64(cfg.RandSeed),
-		localID:      cfg.LocalNodeID,
-		sortedVoters: sv,
-		voterSet:     vSet,
-		remotePeers:  remotes,
-		role:         RoleFollower,
-		healthy:      true,
-		basePos:      bPos,
-		selfMatch:    store.LastPos().Index,
-		commitIndex:  bPos.Index,
-		votesGranted: make(map[string]bool, config.ExpectedVoterCount),
-		peers:        peersMap,
-		waiters:      make(map[uint64]pendingWaiter),
+		cfg:            cfg,
+		store:          store,
+		rng:            newSplitMix64(cfg.RandSeed),
+		localID:        cfg.LocalNodeID,
+		sortedVoters:   sv,
+		voterSet:       vSet,
+		remotePeers:    remotes,
+		role:           RoleFollower,
+		healthy:        true,
+		basePos:        bPos,
+		selfMatch:      store.LastPos().Index,
+		commitIndex:    bPos.Index,
+		votesGranted:   make(map[string]bool, config.ExpectedVoterCount),
+		peers:          peersMap,
+		waiters:        make(map[uint64]pendingWaiter),
+		barrierWaiters: make(map[uint64]pendingBarrierWaiter),
 	}
 
 	var eff Effects
@@ -223,7 +235,9 @@ func (e *Engine) failClosedLocked(now uint64, reason string, err error, eff *Eff
 	e.currentTermNoopIndex = 0
 	e.localReadReady = false
 	e.cancelLeaderAttemptsLocked()
-	e.resolveAllWaitersUnknownLocked(model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "raft", reason, err), eff)
+	storageErr := model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "raft", reason, err)
+	e.resolveAllWaitersUnknownLocked(storageErr, eff)
+	e.cancelAllBarrierWaitersLocked(now, storageErr, "storage_unhealthy", eff)
 	hs := e.store.HardState()
 	e.emitDiag(eff, now, DiagStorageUnhealthy, hs.CurrentTerm, e.store.LastPos().Index, "", "", e.unhealthyRe)
 }
@@ -275,6 +289,32 @@ func (e *Engine) resolveAllWaitersUnknownLocked(err error, eff *Effects) {
 	}
 }
 
+func (e *Engine) cancelAllBarrierWaitersLocked(now uint64, err error, reason string, eff *Effects) {
+	if len(e.barrierWaiters) == 0 {
+		return
+	}
+	ids := make([]uint64, 0, len(e.barrierWaiters))
+	for id := range e.barrierWaiters {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		w := e.barrierWaiters[id]
+		delete(e.barrierWaiters, id)
+		eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+			WaiterID: id,
+			Result: ReadBarrierResult{
+				Token:      w.token,
+				Admitted:   true,
+				Authorized: false,
+				Err:        err,
+			},
+		})
+		e.emitDiag(eff, now, DiagReadBarrierCanceled, w.token.Term, w.token.Index, "", "",
+			fmt.Sprintf("attempt=%d reason=%s", w.token.AttemptID, reason))
+	}
+}
+
 func (e *Engine) stepDownLocked(now uint64, newTerm uint64, clearHint bool, reason string, eff *Effects) error {
 	wasLeader := e.role == RoleLeader
 	wasCand := e.role == RoleCandidate
@@ -297,8 +337,11 @@ func (e *Engine) stepDownLocked(now uint64, newTerm uint64, clearHint bool, reas
 		e.cancelLeaderAttemptsLocked()
 		e.currentTermEntryCommitted = false
 		e.currentTermNoopIndex = 0
-		e.resolveAllWaitersUnknownLocked(model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
-			"leader stepped down to higher term %d before proposal commit confirmed", newTerm), eff)
+		stepErr := model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
+			"leader stepped down to higher term %d before proposal commit confirmed", newTerm)
+		e.resolveAllWaitersUnknownLocked(stepErr, eff)
+		e.cancelAllBarrierWaitersLocked(now, model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
+			"leader stepped down to higher term %d before read barrier authorized", newTerm), "step_down", eff)
 	} else if wasCand {
 		eff.CancelElection = e.activeElectionKeysLocked(e.electionGen - 1)
 	}
@@ -1047,6 +1090,102 @@ func (e *Engine) ProposeTracked(now uint64, cmdBytes []byte, registerWaiter bool
 	return tok, wid, true, eff, nil
 }
 
+// ProposeReadBarrier admits a fresh empty internal no-op (wire.EntryKindNoop) strictly
+// on a healthy, admission-ready current leader for one LINEARIZABLE read attempt.
+// If minVersion > 0 and consumedIndex < minVersion, returns ERR_VERSION_NOT_APPLIED
+// without appending any barrier entry (conservative ADR-053 policy).
+// Returns appendAttempted=true only if admission entered Store.AppendEntries.
+func (e *Engine) ProposeReadBarrier(now uint64, minVersion uint64) (ReadBarrierToken, uint64, bool, Effects, error) {
+	var eff Effects
+	if !e.healthy || (e.cfg.ResolveWaitersOnApply && e.consumerFailed) {
+		return ReadBarrierToken{}, 0, false, eff, model.NewError(model.ErrPoisoned, model.CategoryStorage, "engine", "node consensus or application engine unhealthy")
+	}
+	if e.role != RoleLeader {
+		return ReadBarrierToken{}, 0, false, eff, model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
+			"node %q is not leader (current_term=%d leader_hint=%q)", e.localID, e.store.HardState().CurrentTerm, e.leaderHint)
+	}
+	if e.cfg.RequireLeaderNoopApplied && !e.leaderAdmissionReadyLocked() {
+		return ReadBarrierToken{}, 0, false, eff, model.FormatCodedError(model.ErrVersionNotApplied, model.CategoryLeadership, "readiness",
+			"leader %q has not yet committed and applied current-term no-op in term %d", e.localID, e.store.HardState().CurrentTerm)
+	}
+	if len(e.barrierWaiters) >= e.cfg.MaxPendingBarriers {
+		return ReadBarrierToken{}, 0, false, eff, model.FormatCodedError(model.ErrOverload, model.CategoryBackpressure, "read_barriers",
+			"pending strong read barrier waiters reached limit %d", e.cfg.MaxPendingBarriers)
+	}
+	if minVersion > 0 && e.consumedIndex < minVersion {
+		return ReadBarrierToken{}, 0, false, eff, model.FormatCodedError(model.ErrVersionNotApplied, model.CategoryConsistency, "min_version",
+			"confirmed applied boundary %d is below requested min_version %d", e.consumedIndex, minVersion)
+	}
+
+	lastPos := e.store.LastPos()
+	if lastPos.Index >= raftstore.MaxRepresentableLogIndex {
+		return ReadBarrierToken{}, 0, false, eff, model.NewError(model.ErrLimitExceeded, model.CategoryValidation, "log_index",
+			"log index space exhausted before uint64 wrap")
+	}
+	if e.nextBarrierAttemptID == math.MaxUint64 || e.nextBarrierWaiterID == math.MaxUint64 {
+		return ReadBarrierToken{}, 0, false, eff, model.NewError(model.ErrLimitExceeded, model.CategoryInternal, "read_barrier_id",
+			"read barrier attempt counter exhausted for this incarnation")
+	}
+
+	hs := e.store.HardState()
+	idx := lastPos.Index + 1
+	entry := wire.LogEntry{
+		Index: idx,
+		Term:  hs.CurrentTerm,
+		Kind:  wire.EntryKindNoop,
+	}
+	if err := e.store.AppendEntries([]wire.LogEntry{entry}); err != nil {
+		e.failClosedLocked(now, "failed durable read barrier append", err, &eff)
+		return ReadBarrierToken{}, 0, true, eff, err
+	}
+	e.selfMatch = idx
+
+	e.nextBarrierAttemptID++
+	attemptID := e.nextBarrierAttemptID
+	e.nextBarrierWaiterID++
+	wid := e.nextBarrierWaiterID
+
+	tok := ReadBarrierToken{
+		Incarnation: e.cfg.Incarnation,
+		LeaderGen:   e.leaderGen,
+		AttemptID:   attemptID,
+		Term:        hs.CurrentTerm,
+		Index:       idx,
+	}
+	e.barrierWaiters[wid] = pendingBarrierWaiter{waiterID: wid, token: tok}
+
+	e.emitDiag(&eff, now, DiagReadBarrierAdmitted, hs.CurrentTerm, idx, "", "",
+		fmt.Sprintf("attempt=%d leader_gen=%d min=%d", attemptID, e.leaderGen, minVersion))
+	e.emitDiag(&eff, now, DiagEntrySynced, hs.CurrentTerm, idx, "", "", "read_barrier_noop")
+	e.sendAppendToPeersLocked(now, false, &eff)
+	return tok, wid, true, eff, nil
+}
+
+// CancelBarrierWaiter releases a pending read barrier waiter without deleting any durable log entry.
+func (e *Engine) CancelBarrierWaiter(waiterID uint64, err error) Effects {
+	var eff Effects
+	w, ok := e.barrierWaiters[waiterID]
+	if !ok {
+		return eff
+	}
+	delete(e.barrierWaiters, waiterID)
+	if err == nil {
+		err = model.NewError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "caller canceled read barrier waiter")
+	}
+	eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+		WaiterID: waiterID,
+		Result: ReadBarrierResult{
+			Token:      w.token,
+			Admitted:   true,
+			Authorized: false,
+			Err:        err,
+		},
+	})
+	e.emitDiag(&eff, 0, DiagReadBarrierCanceled, w.token.Term, w.token.Index, "", "",
+		fmt.Sprintf("attempt=%d reason=canceled", w.token.AttemptID))
+	return eff
+}
+
 // CancelWaiter resolves an unresolved proposal waiter with ERR_CANCELED (UNKNOWN_OUTCOME) without deleting durable entries.
 func (e *Engine) CancelWaiter(waiterID uint64, err error) Effects {
 	var eff Effects
@@ -1140,10 +1279,13 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 		e.localReadReady = false
 		e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "",
 			fmt.Sprintf("consumer failed without advancing: %v", ack.Err))
+		consErr := model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "consumer",
+			"application worker failed before confirming entry", ack.Err)
 		if e.cfg.ResolveWaitersOnApply {
-			e.resolveAllWaitersUnknownLocked(model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "consumer",
-				"application worker failed before confirming entry", ack.Err), &eff)
+			e.resolveAllWaitersUnknownLocked(consErr, &eff)
 		}
+		e.cancelAllBarrierWaitersLocked(now, model.WrapError(model.ErrPoisoned, model.CategoryStorage, "consumer",
+			"application worker failed before authorizing read barrier", ack.Err), "consumer_failed", &eff)
 		return eff, ack.Err
 	}
 	if ack.AppliedVersion != ack.Index {
@@ -1155,6 +1297,7 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 		if e.cfg.ResolveWaitersOnApply {
 			e.resolveAllWaitersUnknownLocked(invErr, &eff)
 		}
+		e.cancelAllBarrierWaitersLocked(now, invErr, "consumer_boundary_mismatch", &eff)
 		return eff, invErr
 	}
 	if e.cfg.ResolveWaitersOnApply && ack.Outcome.HasResult {
@@ -1195,6 +1338,7 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 			e.localReadReady = false
 			e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "", invErr.Error())
 			e.resolveAllWaitersUnknownLocked(invErr, &eff)
+			e.cancelAllBarrierWaitersLocked(now, invErr, "consumer_outcome_mismatch", &eff)
 			return eff, invErr
 		}
 	}
@@ -1248,6 +1392,72 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 		}
 	}
 
+	if len(e.barrierWaiters) > 0 {
+		var bids []uint64
+		for id, w := range e.barrierWaiters {
+			if w.token.Index == ack.Index {
+				bids = append(bids, id)
+			}
+		}
+		sort.Slice(bids, func(i, j int) bool { return bids[i] < bids[j] })
+		hs := e.store.HardState()
+		for _, id := range bids {
+			w := e.barrierWaiters[id]
+			delete(e.barrierWaiters, id)
+			if !e.healthy || e.consumerFailed {
+				errUn := model.NewError(model.ErrPoisoned, model.CategoryStorage, "read_barrier",
+					"node unhealthy at read barrier authorization")
+				eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+					WaiterID: id,
+					Result:   ReadBarrierResult{Token: w.token, Admitted: true, Authorized: false, Err: errUn},
+				})
+				e.emitDiag(&eff, now, DiagReadBarrierCanceled, w.token.Term, w.token.Index, "", "",
+					fmt.Sprintf("attempt=%d reason=unhealthy", w.token.AttemptID))
+				continue
+			}
+			if e.role != RoleLeader || w.token.LeaderGen != e.leaderGen {
+				errNL := model.NewError(model.ErrNotLeader, model.CategoryLeadership, "read_barrier",
+					"leadership changed before read barrier authorization")
+				eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+					WaiterID: id,
+					Result:   ReadBarrierResult{Token: w.token, Admitted: true, Authorized: false, Err: errNL},
+				})
+				e.emitDiag(&eff, now, DiagReadBarrierCanceled, w.token.Term, w.token.Index, "", "",
+					fmt.Sprintf("attempt=%d reason=leader_changed", w.token.AttemptID))
+				continue
+			}
+			if w.token.Incarnation != ack.Incarnation ||
+				entry.Kind != wire.EntryKindNoop ||
+				len(entry.Payload) != 0 ||
+				entry.Term != w.token.Term ||
+				ack.Index == e.currentTermNoopIndex {
+				errMis := model.NewError(model.ErrVersionUnavailable, model.CategoryConsistency, "read_barrier",
+					"committed record identity mismatched admitted read barrier token")
+				eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+					WaiterID: id,
+					Result:   ReadBarrierResult{Token: w.token, Admitted: true, Authorized: false, Err: errMis},
+				})
+				e.emitDiag(&eff, now, DiagReadBarrierCanceled, w.token.Term, w.token.Index, "", "",
+					fmt.Sprintf("attempt=%d reason=identity_mismatch", w.token.AttemptID))
+				continue
+			}
+			eff.ResolvedBarriers = append(eff.ResolvedBarriers, BarrierWaiterResolution{
+				WaiterID: id,
+				Result: ReadBarrierResult{
+					Token:              w.token,
+					Admitted:           true,
+					Authorized:         true,
+					BarrierIndex:       ack.Index,
+					BarrierTerm:        ack.Term,
+					ObservedRoleAtAuth: e.role,
+					ObservedTermAtAuth: hs.CurrentTerm,
+				},
+			})
+			e.emitDiag(&eff, now, DiagReadBarrierAuthorized, ack.Term, ack.Index, "", "",
+				fmt.Sprintf("attempt=%d leader_gen=%d", w.token.AttemptID, w.token.LeaderGen))
+		}
+	}
+
 	if e.consumedIndex < e.commitIndex {
 		eff.WakeConsumer = true
 	}
@@ -1266,6 +1476,8 @@ func (e *Engine) Shutdown(now uint64) Effects {
 	e.cancelLeaderAttemptsLocked()
 	e.resolveAllWaitersUnknownLocked(model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "shutdown",
 		"node shutting down before proposal commitment confirmed"), &eff)
+	e.cancelAllBarrierWaitersLocked(now, model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "shutdown",
+		"node shutting down before read barrier authorized"), "shutdown", &eff)
 	eff.CancelLeader = true
 	eff.CancelElection = e.activeElectionKeysLocked(e.electionGen)
 	e.emitDiag(&eff, now, DiagProcessStopped, e.store.HardState().CurrentTerm, e.store.LastPos().Index, "", "", "shutdown")
@@ -1324,6 +1536,7 @@ func (e *Engine) Status(now uint64) EngineStatus {
 		VotesGranted:              votes,
 		Peers:                     peerList,
 		PendingWaiters:            len(e.waiters),
+		PendingBarriers:           len(e.barrierWaiters),
 		ConsumerAttached:          e.cfg.ConsumerAttached,
 		ConsumerMode:              e.cfg.ConsumerMode,
 		ConsumerFailed:            e.consumerFailed,

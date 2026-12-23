@@ -169,6 +169,7 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"client txn (one-attempt, non-retrying)",
 			"client transfer (one-attempt, non-retrying)",
 			"client read (LOCAL | HISTORICAL)",
+			"client read-v2 (LINEARIZABLE default | AT_VERSION | LOCAL)",
 			"session init",
 			"session status",
 			"session begin",
@@ -177,7 +178,6 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"session ack-result (explicit receipt)",
 		},
 		UnsupportedCapabilities: []string{
-			"linearizable-read-barriers (Phase 09)",
 			"recovery-snapshots-and-compaction (Phase 10-11)",
 			"client-sdk-and-cluster-launcher (Phase 12)",
 		},

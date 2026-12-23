@@ -12,13 +12,14 @@ import (
 
 	"veritydb/internal/config"
 	"veritydb/internal/model"
+	"veritydb/internal/readsvc"
 	"veritydb/internal/rsmclient"
 	"veritydb/pkg/protocol"
 )
 
 func runClient(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: verityctl client <status|txn|transfer|read> ...")
+		fmt.Fprintln(stderr, "usage: verityctl client <status|txn|transfer|read|read-v2> ...")
 		return 2
 	}
 	switch args[0] {
@@ -30,8 +31,10 @@ func runClient(args []string, stdout, stderr io.Writer) int {
 		return runClientTransfer(args[1:], stdout, stderr)
 	case "read":
 		return runClientRead(args[1:], stdout, stderr)
+	case "read-v2":
+		return runClientReadV2(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "unknown client subcommand %q (want status|txn|transfer|read)\n", args[0])
+		fmt.Fprintf(stderr, "unknown client subcommand %q (want status|txn|transfer|read|read-v2)\n", args[0])
 		return 2
 	}
 }
@@ -286,6 +289,147 @@ func runClientRead(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "  [%d] status=%s found=%v mut_ver=%d val=%s\n",
 			i, it.Status, it.Found, uint64(it.MutationIndex), val)
+	}
+	return 0
+}
+
+func runClientReadV2(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("client read-v2", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	endpoint := fs.String("endpoint", "", "single HTTP client URL")
+	cfgPath := fs.String("config", "", "optional cluster JSON path for bounded retry across configured endpoints")
+	modeStr := fs.String("mode", string(readsvc.ModeLinearizable), "consistency mode: LINEARIZABLE (default), AT_VERSION, or LOCAL")
+	atVersion := fs.Uint64("at-version", 0, "exact snapshot version (required for AT_VERSION)")
+	minVersion := fs.Uint64("min-version", 0, "minimum version bound (for LINEARIZABLE or LOCAL)")
+	waitFlag := fs.Bool("wait", false, "passively wait for at-version or min-version within timeout-ms")
+	timeoutMS := fs.Uint64("timeout-ms", protocol.DefaultReadV2TimeoutMS, "total operation deadline ms")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	var keysText, keysB64 []string
+	fs.Func("key", "UTF-8 key (repeatable)", func(s string) error {
+		keysText = append(keysText, s)
+		return nil
+	})
+	fs.Func("key-b64", "canonical base64 key (repeatable)", func(s string) error {
+		keysB64 = append(keysB64, s)
+		return nil
+	})
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	if fs.NArg() != 0 || (*endpoint == "" && *cfgPath == "") {
+		fmt.Fprintln(stderr, "usage: verityctl client read-v2 (--endpoint <url> | --config <path>) [--mode LINEARIZABLE|AT_VERSION|LOCAL] [--at-version N | --min-version N] [--wait] (--key S | --key-b64 B)... [--timeout-ms N] [--json]")
+		return 2
+	}
+	var keys [][]byte
+	for _, k := range keysText {
+		b, err := parseKeyText(k)
+		if err != nil {
+			return writeError(stderr, *jsonOut, 2, err)
+		}
+		keys = append(keys, b)
+	}
+	for _, kb := range keysB64 {
+		b, err := parseKeyBase64(kb)
+		if err != nil {
+			return writeError(stderr, *jsonOut, 2, err)
+		}
+		keys = append(keys, b)
+	}
+	if len(keys) == 0 {
+		fmt.Fprintln(stderr, "at least one --key or --key-b64 is required")
+		return 2
+	}
+
+	mode := readsvc.Mode(strings.TrimSpace(*modeStr))
+	if !mode.IsValid() {
+		return writeError(stderr, *jsonOut, 2, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "mode",
+			"unsupported mode %q (want LINEARIZABLE, AT_VERSION, or LOCAL)", *modeStr))
+	}
+	var atPtr, minPtr *uint64
+	if setFlags["at-version"] {
+		v := *atVersion
+		atPtr = &v
+	}
+	if setFlags["min-version"] {
+		v := *minVersion
+		minPtr = &v
+	}
+
+	var eps []string
+	var clOpts rsmclient.Options
+	clOpts.RequestTimeout = time.Duration(*timeoutMS) * time.Millisecond
+	if *cfgPath != "" {
+		cfg, err := config.LoadFile(*cfgPath)
+		if err != nil {
+			return writeError(stderr, *jsonOut, exitCodeForError(err), err)
+		}
+		clOpts.ExpectedClusterID = cfg.ClusterID.String()
+		clOpts.EndpointNodeIDs = make(map[string]string, len(cfg.Members))
+		for _, m := range cfg.Members {
+			u := "http://" + m.ClientAddr
+			eps = append(eps, u)
+			clOpts.EndpointNodeIDs[u] = m.NodeID
+		}
+	} else {
+		eps = []string{*endpoint}
+	}
+
+	cl := rsmclient.New(clOpts)
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutMS)*time.Millisecond)
+	defer cancel()
+
+	var resp protocol.ReadV2Response
+	var err error
+	if *cfgPath != "" {
+		opts := rsmclient.ReadV2Options{
+			MinVersion: minPtr,
+			Wait:       *waitFlag,
+			Timeout:    time.Duration(*timeoutMS) * time.Millisecond,
+		}
+		switch mode {
+		case readsvc.ModeLinearizable:
+			resp, err = cl.GetMany(ctx, eps, keys, opts)
+		case readsvc.ModeAtVersion:
+			if atPtr == nil {
+				return writeError(stderr, *jsonOut, 2, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "at-version", "--at-version is required for AT_VERSION"))
+			}
+			resp, err = cl.GetAtVersion(ctx, eps, *atPtr, keys, opts)
+		case readsvc.ModeLocal:
+			resp, err = cl.GetLocal(ctx, eps, keys, opts)
+		}
+	} else {
+		resp, _, err = cl.ReadV2Once(ctx, *endpoint, mode, atPtr, minPtr, *waitFlag, *timeoutMS, keys)
+	}
+	if err != nil {
+		if *jsonOut && resp.Error != nil {
+			_ = json.NewEncoder(stderr).Encode(resp)
+			return 1
+		}
+		return writeError(stderr, *jsonOut, 1, err)
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(stdout).Encode(resp)
+		return 0
+	}
+	fmt.Fprintf(stdout, "mode=%s stale_allowed=%v snapshot_version=%d node=%s items=%d",
+		resp.Mode, resp.StaleAllowed, uint64(resp.SnapshotVersion), resp.NodeID, len(resp.Items))
+	if resp.Barrier != nil {
+		fmt.Fprintf(stdout, " barrier=%d@term%d", uint64(resp.Barrier.BarrierIndex), uint64(resp.Barrier.BarrierTerm))
+	}
+	fmt.Fprintln(stdout)
+	for i, it := range resp.Items {
+		val := ""
+		if it.Value != nil {
+			raw, _ := base64.StdEncoding.DecodeString(*it.Value)
+			val = fmt.Sprintf("%q", string(raw))
+		}
+		fmt.Fprintf(stdout, "  [%d] status=%s found=%v mut_ver=%d tomb_ver=%d val=%s\n",
+			i, it.Status, it.Found, uint64(it.MutationVersion), uint64(it.TombstoneVersion), val)
 	}
 	return 0
 }

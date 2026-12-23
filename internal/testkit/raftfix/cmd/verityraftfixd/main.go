@@ -19,6 +19,7 @@ import (
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/readsvc"
 	"veritydb/internal/server"
 	"veritydb/internal/statemachine"
 	"veritydb/internal/storage/mvcc"
@@ -180,6 +181,14 @@ func main() {
 		opts.ResponseHooks = &server.ResponseHooks{
 			OnBeforeTxnResponseWrite: func(tok raft.ProposalToken, appliedVersion uint64) {
 				pauseState.maybePause("before_response_write", appliedVersion)
+			},
+		}
+		opts.ReadServiceHooks = &readsvc.ServiceHooks{
+			OnAfterBarrierAuthBeforeLookup: func(barrierIndex, _ uint64) {
+				pauseState.maybePause("after_barrier_auth_before_lookup", barrierIndex)
+			},
+			OnBeforeEncode: func(_ readsvc.Mode, snapshotVersion uint64) {
+				pauseState.maybePause("before_read_encode", snapshotVersion)
 			},
 		}
 	} else {

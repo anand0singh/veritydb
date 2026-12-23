@@ -151,4 +151,66 @@ sequenceDiagram
 - **`internal/raft`**: Owner-controlled apply waiters (`ResolveWaitersOnApply`), `RequireLeaderNoopApplied` (`LeaderAdmissionReady`), pinned startup `RecoveryTargetIndex` (`LocalReadReady`), mutex-serialized `Node.Propose` cancel arbitration (`NOT_ADMITTED` vs `UNKNOWN`), `64` pending waiters, and `32 MiB` ingress queue cap.
 - **`internal/server` & `cmd/verityd serve`**: Connects `ConsensusRuntime` (`EnableStateMachine: true`, `mode: "replicated-rsm"`) cleanly to `POST /v1/transactions`, `POST /v1/read` (`LOCAL` / `HISTORICAL`), `GET /health/ready`, and coherent `GET /v1/status` (`cluster_write_ready: false`, `strong_read_ready: false`).
 - **`internal/rsmclient` & `cmd/verityctl client`**: Bounded single-attempt HTTP client helper (redirects/proxies disabled, zero POST retry) and CLI (`status|txn|transfer|read`).
-- **`internal/testkit/rsmoracle`, `raftsim` RSM mode & `verityraftfixd -rsm`**: Independent `math/big` + plain-map oracle and cross-layer checker, RSM fault simulation, and isolated real-process pause/crash controls (`before_publish`, `after_publish_before_ack`, `before_response_write`).
+- **`internal/testkit/rsmoracle`, `raftsim` RSM mode & `verityraftfixd -rsm`**: Independent `math/big` + plain-map oracle and cross-layer checker, RSM fault simulation, and isolated real-process pause/crash controls (`before_publish`, `after_publish_before_ack`, `before_response_write`, `after_barrier_auth_before_lookup`, `before_read_encode`).
+
+## Phase 09 — Distributed Read Consistency Diagrams (`FTTDB-P09-01`)
+
+### 1. Successful `LINEARIZABLE` Strong Read (Logged No-op Barrier)
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant H as HTTP /v2/read & readsvc
+    participant O as Raft Single Owner (raft.Engine)
+    participant S as Durable Log (raftstore)
+    participant F as Follower Quorum
+    participant M as State Machine Worker (statemachine)
+
+    C->>H: POST /v2/read (mode omitted -> LINEARIZABLE, keys)
+    H->>H: Validate strict JSON, acquire strongSem permit
+    H->>O: Status() -> verify healthy leader & leaderAdmissionReady
+    H->>O: ProposeReadBarrier(minVersion)
+    O->>S: Append empty EntryKindNoop at B (term T, fsync)
+    O->>F: AppendEntries(B, T, noop)
+    F-->>O: Durable success match >= B (majority)
+    O->>O: Advance commitIndex >= B (current-term rule)
+    O->>M: PopNextCommitRecord(B)
+    M->>M: Advance boundary to B (no user/session mutation), atomic Publish
+    M-->>O: AckCommitWithResult(inc, B, T, noop)
+    O-->>H: Authorize exact cutoff (B, T, leaderGen)
+    H->>H: Acquire workerSem, AcquireAt(B), GetMany(keys), reserve bytes
+    H-->>C: 200 OK (mode=LINEARIZABLE, snapshot_version=B, barrier=B@T)
+    C->>C: Validate cluster, mode, barrier_index==snapshot_version, key order
+```
+
+### 2. Isolated Former Leader Rejects Fresh Strong Read
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant L1 as Isolated Old Leader (minority)
+    participant L2 as Elected Successor (majority)
+
+    C->>L2: POST /v1/transactions (transfer 125 at T)
+    L2-->>C: 200 OK TERMINAL (875/425, outcome_version=T)
+    Note over L1,L2: Peer links severed in both directions; L1 stays alive
+    C->>L1: POST /v2/read LINEARIZABLE (no redirect/retry)
+    L1->>L1: ProposeReadBarrier -> local append cannot reach majority
+    L1-->>C: 504/409 Typed Error (no barrier authorized, no stale data)
+    C->>L1: POST /v2/read LOCAL (explicit stale-allowed)
+    L1-->>C: 200 OK (mode=LOCAL, stale_allowed=true, 1000/300, no barrier)
+```
+
+### 3. Overlapping Write `C > B` While Authorized Read at `B` Is Paused
+```mermaid
+sequenceDiagram
+    participant R as Strong Read Worker (B)
+    participant M as State Machine PublishedState
+    participant W as Conflicting Write (C > B)
+
+    Note over R: Owner authorized exact barrier B
+    R->>R: Paused after auth before lookup
+    W->>M: Commit & publish conflicting write/delete at C > B
+    Note over M: Root now at C, retaining full history including B
+    R->>M: AcquireAt(B) (strict cutoff B, NOT latest C)
+    M-->>R: Immutable historical view at B
+    R-->>R: Return exact values/metadata at B (legal under overlap)
+```

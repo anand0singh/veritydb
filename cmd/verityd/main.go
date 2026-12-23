@@ -128,8 +128,6 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"serve (replicated-rsm)",
 		},
 		UnsupportedCapabilities: []string{
-			"durable-session-dedup (Phase 08)",
-			"linearizable-read-barriers (Phase 09)",
 			"snapshot-installation (Phase 10)",
 			"log-compaction (Phase 11)",
 			"cluster-launcher (Phase 12)",

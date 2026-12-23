@@ -48,11 +48,13 @@ type NodeConfig struct {
 	RPCTimeout               time.Duration
 	MaxEntriesPerBatch       int
 	MaxPendingWaiters        int
+	MaxPendingBarriers       int
 	MaxProposalQueueBytes    int
 	MaxOutboundRPCs          int
 	ControlQueueSize         int
 	ProposalQueueSize        int
 	EventSink                func(DiagEvent)
+	OnAppliedBoundary        func(incarnation, boundary uint64)
 }
 
 type controlMsg func(o *ownerRuntime)
@@ -93,21 +95,37 @@ type proposalAdmission struct {
 	err      error
 }
 
+type barrierReq struct {
+	minVersion uint64
+	ctx        context.Context
+	mu         sync.Mutex
+	phase      admissionPhase
+	reply      chan barrierAdmission
+}
+
+type barrierAdmission struct {
+	admitted bool
+	tok      ReadBarrierToken
+	waitCh   <-chan ReadBarrierResult
+	err      error
+}
+
 type ownerRuntime struct {
-	node        *Node
-	eng         *Engine
-	waiters     map[uint64]chan ProposalResult
-	rpcSem      chan struct{}
-	rpcWG       *sync.WaitGroup
-	stopCtx     context.Context
-	elTimer     *time.Timer
-	elActive    bool
-	hbTimer     *time.Timer
-	hbActive    bool
-	retryTimer  *time.Timer
-	retryActive bool
-	retryDue    uint64
-	elDeadline  uint64
+	node           *Node
+	eng            *Engine
+	waiters        map[uint64]chan ProposalResult
+	barrierWaiters map[uint64]chan ReadBarrierResult
+	rpcSem         chan struct{}
+	rpcWG          *sync.WaitGroup
+	stopCtx        context.Context
+	elTimer        *time.Timer
+	elActive       bool
+	hbTimer        *time.Timer
+	hbActive       bool
+	retryTimer     *time.Timer
+	retryActive    bool
+	retryDue       uint64
+	elDeadline     uint64
 }
 
 // Node orchestrates a single-owner Raft Engine goroutine, bounded outbound transport
@@ -121,6 +139,7 @@ type Node struct {
 
 	controlCh  chan controlMsg
 	proposalCh chan *proposalReq
+	barrierCh  chan *barrierReq
 	wakeCons   chan struct{}
 
 	stopOnce sync.Once
@@ -211,6 +230,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 			maxPendingWaiters = 64
 		}
 	}
+	maxPendingBarriers := cfg.MaxPendingBarriers
+	if maxPendingBarriers <= 0 {
+		maxPendingBarriers = 64
+	}
 	maxIngBytes := cfg.MaxProposalQueueBytes
 	if maxIngBytes <= 0 {
 		maxIngBytes = defaultMaxProposalQueueBytes
@@ -227,6 +250,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		RetryTicks:               retry,
 		MaxEntriesPerBatch:       cfg.MaxEntriesPerBatch,
 		MaxPendingWaiters:        maxPendingWaiters,
+		MaxPendingBarriers:       maxPendingBarriers,
 		ConsumerAttached:         cfg.Consumer != nil,
 		ConsumerMode:             cfg.ConsumerMode,
 		AllowNoConsumer:          cfg.AllowNoConsumer,
@@ -249,6 +273,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		startAt:     startAt,
 		controlCh:   make(chan controlMsg, ctrlCap),
 		proposalCh:  make(chan *proposalReq, propCap),
+		barrierCh:   make(chan *barrierReq, maxPendingBarriers),
 		wakeCons:    make(chan struct{}, 1),
 		stopCtx:     stopCtx,
 		stopFunc:    stopCancel,
@@ -258,15 +283,16 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	owner := &ownerRuntime{
-		node:       n,
-		eng:        eng,
-		waiters:    make(map[uint64]chan ProposalResult),
-		rpcSem:     make(chan struct{}, maxRPCs),
-		rpcWG:      &n.rpcWG,
-		stopCtx:    stopCtx,
-		elTimer:    newStoppedTimer(),
-		hbTimer:    newStoppedTimer(),
-		retryTimer: newStoppedTimer(),
+		node:           n,
+		eng:            eng,
+		waiters:        make(map[uint64]chan ProposalResult),
+		barrierWaiters: make(map[uint64]chan ReadBarrierResult),
+		rpcSem:         make(chan struct{}, maxRPCs),
+		rpcWG:          &n.rpcWG,
+		stopCtx:        stopCtx,
+		elTimer:        newStoppedTimer(),
+		hbTimer:        newStoppedTimer(),
+		retryTimer:     newStoppedTimer(),
 	}
 
 	owner.processEffects(initEff)
@@ -339,6 +365,18 @@ func (n *Node) runOwner(o *ownerRuntime) {
 			select {
 			case p := <-n.proposalCh:
 				p.handlerOnce.Do(func() { p.releaseRef() })
+			case b := <-n.barrierCh:
+				b.mu.Lock()
+				if b.phase == admQueued {
+					b.phase = admRejectedBeforeAdmission
+					b.mu.Unlock()
+					b.reply <- barrierAdmission{
+						admitted: false,
+						err:      model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "read_barrier", "node shutting down before barrier admission"),
+					}
+				} else {
+					b.mu.Unlock()
+				}
 			default:
 				n.wg.Done()
 				return
@@ -374,6 +412,8 @@ func (n *Node) runOwner(o *ownerRuntime) {
 			o.processEffects(o.eng.Tick(n.nowMS()))
 		case p := <-n.proposalCh:
 			o.handleProposal(p)
+		case b := <-n.barrierCh:
+			o.handleBarrier(b)
 		}
 	}
 }
@@ -425,6 +465,57 @@ func (o *ownerRuntime) handleProposal(p *proposalReq) {
 	p.reply <- proposalAdmission{admitted: true, tok: tok, waitCh: ch}
 }
 
+func (o *ownerRuntime) handleBarrier(b *barrierReq) {
+	b.mu.Lock()
+	if b.phase != admQueued {
+		b.mu.Unlock()
+		b.reply <- barrierAdmission{
+			admitted: false,
+			err:      model.NewError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "canceled prior to owner admission"),
+		}
+		return
+	}
+	if b.ctx != nil && b.ctx.Err() != nil {
+		b.phase = admRejectedBeforeAdmission
+		b.mu.Unlock()
+		b.reply <- barrierAdmission{
+			admitted: false,
+			err:      model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "context canceled before owner barrier admission", b.ctx.Err()),
+		}
+		return
+	}
+	b.phase = admAdmissionStarted
+	b.mu.Unlock()
+
+	now := o.node.nowMS()
+	tok, wid, appendAttempted, eff, err := o.eng.ProposeReadBarrier(now, b.minVersion)
+	if err != nil {
+		o.processEffects(eff)
+		b.mu.Lock()
+		if !appendAttempted {
+			b.phase = admRejectedBeforeAdmission
+			b.mu.Unlock()
+			b.reply <- barrierAdmission{admitted: false, err: err}
+			return
+		}
+		b.phase = admUnknownOnAppendErr
+		b.mu.Unlock()
+		b.reply <- barrierAdmission{
+			admitted: true,
+			err:      model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "read_barrier", "append failed during read barrier admission", err),
+		}
+		return
+	}
+
+	ch := make(chan ReadBarrierResult, 1)
+	o.barrierWaiters[wid] = ch
+	b.mu.Lock()
+	b.phase = admAdmitted
+	b.mu.Unlock()
+	o.processEffects(eff)
+	b.reply <- barrierAdmission{admitted: true, tok: tok, waitCh: ch}
+}
+
 func (o *ownerRuntime) processEffects(eff Effects) {
 	if len(eff.Events) > 0 {
 		o.node.appendEvents(eff.Events)
@@ -433,6 +524,12 @@ func (o *ownerRuntime) processEffects(eff Effects) {
 		if ch, ok := o.waiters[rw.WaiterID]; ok {
 			delete(o.waiters, rw.WaiterID)
 			ch <- rw.Result
+		}
+	}
+	for _, rb := range eff.ResolvedBarriers {
+		if ch, ok := o.barrierWaiters[rb.WaiterID]; ok {
+			delete(o.barrierWaiters, rb.WaiterID)
+			ch <- rb.Result
 		}
 	}
 	if eff.WakeConsumer {
@@ -597,6 +694,9 @@ func (n *Node) runConsumer(cons CommitConsumer) {
 		if ack.Err != nil || ackErr != nil {
 			// Halt consumer worker cleanly per invariant without stopping Raft heartbeats/elections.
 			return
+		}
+		if n.cfg.OnAppliedBoundary != nil {
+			n.cfg.OnAppliedBoundary(ack.Incarnation, ack.Index)
 		}
 	}
 }
@@ -900,6 +1000,120 @@ func (n *Node) Propose(ctx context.Context, cmdBytes []byte, wait bool) (Proposa
 		err := model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
 			"deadline expired or caller disconnected after log admission", ctx.Err())
 		return ProposalResult{Token: adm.tok, Admitted: true, Outcome: ProposalUnknown, Err: err}, err
+	}
+}
+
+// ProposeReadBarrier submits a fresh empty internal no-op barrier request to the single Raft owner
+// and waits for one owner-serialized terminal authorization at exact barrier index B.
+// Cancellation after admission cleans up only local waiter state and never deletes committed entries.
+func (n *Node) ProposeReadBarrier(ctx context.Context, minVersion uint64) (ReadBarrierResult, error) {
+	if n.stopCtx.Err() != nil {
+		err := model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "node", "node is shutting down before read barrier admission")
+		return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+	}
+	if ctx.Err() != nil {
+		err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "canceled before queue dispatch", ctx.Err())
+		return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+	}
+
+	req := &barrierReq{
+		minVersion: minVersion,
+		ctx:        ctx,
+		phase:      admQueued,
+		reply:      make(chan barrierAdmission, 1),
+	}
+
+	select {
+	case n.barrierCh <- req:
+	case <-n.stopCtx.Done():
+		err := model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "node", "node is shutting down before read barrier dispatch")
+		return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+	case <-ctx.Done():
+		err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "canceled before read barrier queue dispatch", ctx.Err())
+		return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+	default:
+		err := model.NewError(model.ErrOverload, model.CategoryBackpressure, "read_barriers",
+			"strong read barrier admission queue saturated")
+		return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+	}
+
+	var adm barrierAdmission
+	select {
+	case adm = <-req.reply:
+	case <-n.stopCtx.Done():
+		req.mu.Lock()
+		if req.phase == admQueued {
+			req.phase = admRejectedBeforeAdmission
+			req.mu.Unlock()
+			err := model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "node", "node shut down before read barrier admission")
+			return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+		}
+		req.mu.Unlock()
+		err := model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "read_barrier", "node shut down during read barrier admission")
+		return ReadBarrierResult{Admitted: true, Authorized: false, Err: err}, err
+	case <-ctx.Done():
+		req.mu.Lock()
+		switch req.phase {
+		case admQueued:
+			req.phase = admRejectedBeforeAdmission
+			req.mu.Unlock()
+			err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "canceled prior to owner barrier admission", ctx.Err())
+			return ReadBarrierResult{Admitted: false, Authorized: false, Err: err}, err
+		case admRejectedBeforeAdmission:
+			req.mu.Unlock()
+			admLate := <-req.reply
+			return ReadBarrierResult{Admitted: false, Authorized: false, Err: admLate.err}, admLate.err
+		}
+		req.mu.Unlock()
+		_ = n.submitControl(func(o *ownerRuntime) {
+			select {
+			case admLate := <-req.reply:
+				if admLate.waitCh != nil {
+					for wid, wch := range o.barrierWaiters {
+						if wch == admLate.waitCh {
+							o.processEffects(o.eng.CancelBarrierWaiter(wid, ctx.Err()))
+							break
+						}
+					}
+				}
+			default:
+			}
+		})
+		err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "deadline or cancellation raced with barrier admission", ctx.Err())
+		return ReadBarrierResult{Admitted: true, Authorized: false, Err: err}, err
+	}
+
+	if adm.err != nil {
+		return ReadBarrierResult{Token: adm.tok, Admitted: adm.admitted, Authorized: false, Err: adm.err}, adm.err
+	}
+
+	select {
+	case res := <-adm.waitCh:
+		return res, res.Err
+	case <-n.stopCtx.Done():
+		select {
+		case res := <-adm.waitCh:
+			return res, res.Err
+		default:
+		}
+		err := model.NewError(model.ErrVersionUnavailable, model.CategoryAvailability, "read_barrier", "node shutting down before barrier authorized")
+		return ReadBarrierResult{Token: adm.tok, Admitted: true, Authorized: false, Err: err}, err
+	case <-ctx.Done():
+		select {
+		case res := <-adm.waitCh:
+			return res, res.Err
+		default:
+		}
+		_ = n.submitControl(func(o *ownerRuntime) {
+			for wid, wch := range o.barrierWaiters {
+				if wch == adm.waitCh {
+					o.processEffects(o.eng.CancelBarrierWaiter(wid, ctx.Err()))
+					break
+				}
+			}
+		})
+		err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "read_barrier", "deadline expired or caller canceled awaiting barrier", ctx.Err())
+		return ReadBarrierResult{Token: adm.tok, Admitted: true, Authorized: false, Err: err}, err
 	}
 }
 

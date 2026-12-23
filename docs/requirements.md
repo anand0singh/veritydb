@@ -598,3 +598,40 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P08-RTY-08** | Marker and identity validation | `TestP08RTY08ClusterDigestAndAppSemanticsMarker` |
 | **P08-RTY-09** | Positive replay deduplication replacing Phase 07 limitation test | `TestP07INT04CompetingTransfersAnd05DuplicateDemo` |
 | **P08-INT-10** | Final Phase 08 release-gate audit | `scripts/phase08/main.go`, `TestRequirementsRegistryConsistency` |
+| **READ-01** | Strong linearizable read fence (`POST /v2/read`) | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite`, `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply`, `TestP09INT04_ApplicationLagAndExactCutRace` |
+| **P09-INV-01** | Committed-only visibility | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply`, `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INV-02** | Explicit consistency (`LINEARIZABLE` default, no downgrade) | `TestP09API01_02_03_04_StrictReadV2ParsingAndLimits`, `TestP09API05_06_07_09_ExactMetadataPositionalAndMemoryReservation` |
+| **P09-INV-03** | Fresh barrier per strong read attempt | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply` |
+| **P09-INV-04** | Legal barrier admission on ready leader only | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply`, `TestP09API01_02_03_04_StrictReadV2ParsingAndLimits` |
+| **P09-INV-05** | Ordinary durable append and current-term majority commit | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply`, `TestP09BAR07_09_10_StepDownBeforeAuthConservativeAndStorageFailure` |
+| **P09-INV-06** | Exact term/index/kind/incarnation authorization | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply` |
+| **P09-INV-07** | Exact cutoff `B` even on advanced root | `TestP09VIEW03_LaterRootEarlierExactCut`, `TestP09INT04_ApplicationLagAndExactCutRace` |
+| **P09-INV-08** | Single atomic snapshot per multi-key batch | `TestP09API05_06_07_09_ExactMetadataPositionalAndMemoryReservation`, `TestP09REC06_07_LinearizabilityCheckerControlsAndInconclusive` |
+| **P09-INV-09** | Correct presence, empty value, tombstone, and mutation metadata | `TestP09API05_06_07_09_ExactMetadataPositionalAndMemoryReservation`, `TestP09REC05_IndependentPrefixOraclePositiveAndNegative` |
+| **P09-INV-10** | Real-time nonoverlap precedence | `TestP09REC06_07_LinearizabilityCheckerControlsAndInconclusive`, `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INV-11** | Minority safety (isolated old leader rejects strong read) | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite`, `TestP09INT03_MajorityAndNoQuorum` |
+| **P09-INV-12** | Role fencing (cancel before auth; immutable after auth) | `TestP09BAR07_09_10_StepDownBeforeAuthConservativeAndStorageFailure`, `TestP09REC08And09_DeterministicBarrierReplacementAndReplay` |
+| **P09-INV-13** | Application lag blocks authorization | `TestP09INT04_ApplicationLagAndExactCutRace`, `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply` |
+| **P09-INV-14** | Minimum bound enforcement and exact `AT_VERSION` | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite`, `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-15** | Version zero is empty genesis under readiness gate | `TestP09API05_06_07_09_ExactMetadataPositionalAndMemoryReservation` |
+| **P09-INV-16** | Read barrier has no user/session side effect | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply`, `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-17** | Reads preserve accepted session records and client files | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-18** | Cancellation releases local waiters without deleting log entries | `TestP09BAR07_09_10_StepDownBeforeAuthConservativeAndStorageFailure` |
+| **P09-INV-19** | Incarnation separation across restarts | `TestP09VIEW09_VersionNotifierNoLostWakeupsAndBounds`, `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-20** | Recovery readiness gating | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-21** | Failure honesty (no partial or downgraded success) | `TestP09API01_02_03_04_StrictReadV2ParsingAndLimits`, `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INV-22** | Bounded resource use and cleanup | `TestP09API05_06_07_09_ExactMetadataPositionalAndMemoryReservation`, `TestP09VIEW09_VersionNotifierNoLostWakeupsAndBounds` |
+| **P09-INV-23** | Lost-wakeup-free `VersionNotifier` | `TestP09VIEW09_VersionNotifierNoLostWakeupsAndBounds` |
+| **P09-INV-24** | Format compatibility (`VDBAPP01` epoch 8 preserved) | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INV-25** | Cross-replica exact-cut historical equivalence | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INV-26** | No read lease, `ReadIndex`, compaction, or pruning | `TestP09BAR01_03_06_FreshBarriersCorrelationAndCommitVsApply` |
+| **P09-INV-27** | Trace authenticity and real subprocess evidence | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite`, `TestP09INT09_ReadAndWriteRecoveryTrials` |
+| **P09-INV-28** | Regression preservation and fuzz validation | `FuzzDecodeReadV2Request`, `FuzzDecodeReadV2Response`, `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INT-01** | Isolated former leader rejects fresh strong read | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INT-02** | Successor strong read sees complete transfer | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P09-INT-03** | Strong reads with one member down and no quorum | `TestP09INT03_MajorityAndNoQuorum` |
+| **P09-INT-04** | Application lag and exact snapshot race | `TestP09INT04_ApplicationLagAndExactCutRace` |
+| **P09-INT-06** | Acknowledged leader kill, retry, and strong visibility | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INT-07** | Complete cluster restart and reestablished strong reads | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
+| **P09-INT-09** | Read and write recovery measurements (10 trials) | `TestP09INT09_ReadAndWriteRecoveryTrials` |
+| **P09-INT-10** | Final Phase 09 release-gate audit | `scripts/phase09/main.go`, `TestRequirementsRegistryConsistency` |

@@ -52,6 +52,7 @@ type EngineConfig struct {
 	RetryTicks               uint64 // Bounded transport backoff interval before retrying peer RPC.
 	MaxEntriesPerBatch       int    // 0 -> cfg.Transport.MaxAppendEntries; 1 permitted for counterexample tests.
 	MaxPendingWaiters        int    // Default 128 (or 64 in Phase 07 RSM mode).
+	MaxPendingBarriers       int    // Default 64 concurrent strong read barrier waiters.
 	ConsumerAttached         bool
 	ConsumerMode             string // e.g. "transcript", "ConsensusOnly", or "replicated-rsm"
 	AllowNoConsumer          bool   // If true, consensus commits without halting when no consumer is attached.
@@ -170,6 +171,36 @@ type WaiterResolution struct {
 	Result   ProposalResult
 }
 
+// ReadBarrierToken uniquely correlates one owner-admitted strong read no-op barrier
+// within a single node incarnation and leadership generation.
+type ReadBarrierToken struct {
+	Incarnation uint64 `json:"incarnation"`
+	LeaderGen   uint64 `json:"leader_gen"`
+	AttemptID   uint64 `json:"attempt_id"`
+	Term        uint64 `json:"term"`
+	Index       uint64 `json:"index"`
+}
+
+// ReadBarrierResult is the single-assignment terminal outcome for a read barrier waiter.
+// Authorized is true strictly when the exact no-op barrier committed and applied under
+// the matching incarnation and leadership generation while healthy and still leader.
+type ReadBarrierResult struct {
+	Token              ReadBarrierToken
+	Admitted           bool
+	Authorized         bool
+	BarrierIndex       uint64
+	BarrierTerm        uint64
+	ObservedRoleAtAuth Role
+	ObservedTermAtAuth uint64
+	Err                error
+}
+
+// BarrierWaiterResolution is emitted by Engine when a registered read barrier waiter resolves.
+type BarrierWaiterResolution struct {
+	WaiterID uint64
+	Result   ReadBarrierResult
+}
+
 // CommitRecord represents one contiguous committed log entry offered to the downstream consumer.
 // Payload is an owned deep copy (nil for EntryKindNoop).
 type CommitRecord struct {
@@ -198,24 +229,27 @@ type PeerStatus struct {
 type DiagEventKind string
 
 const (
-	DiagProcessStarted    DiagEventKind = "process_started"
-	DiagProcessStopped    DiagEventKind = "process_stopped"
-	DiagTermPersisted     DiagEventKind = "term_persisted"
-	DiagVoteGranted       DiagEventKind = "vote_granted"
-	DiagElectionStarted   DiagEventKind = "election_started"
-	DiagLeaderElected     DiagEventKind = "leader_elected"
-	DiagEntrySynced       DiagEventKind = "entry_synced"
-	DiagSuffixSelected    DiagEventKind = "suffix_selected"
-	DiagAppendVerified    DiagEventKind = "append_verified"
-	DiagMatchAdvanced     DiagEventKind = "match_advanced"
-	DiagCommitAdvanced    DiagEventKind = "commit_advanced"
-	DiagConsumerCompleted DiagEventKind = "consumer_completed"
-	DiagStepDown          DiagEventKind = "step_down"
-	DiagStorageUnhealthy  DiagEventKind = "storage_unhealthy"
-	DiagProposalAdmitted  DiagEventKind = "proposal_admitted"
-	DiagApplyAuthorized   DiagEventKind = "apply_authorized"
-	DiagWaiterTerminal    DiagEventKind = "waiter_terminal_selected"
-	DiagWaiterUnknown     DiagEventKind = "waiter_unknown_selected"
+	DiagProcessStarted        DiagEventKind = "process_started"
+	DiagProcessStopped        DiagEventKind = "process_stopped"
+	DiagTermPersisted         DiagEventKind = "term_persisted"
+	DiagVoteGranted           DiagEventKind = "vote_granted"
+	DiagElectionStarted       DiagEventKind = "election_started"
+	DiagLeaderElected         DiagEventKind = "leader_elected"
+	DiagEntrySynced           DiagEventKind = "entry_synced"
+	DiagSuffixSelected        DiagEventKind = "suffix_selected"
+	DiagAppendVerified        DiagEventKind = "append_verified"
+	DiagMatchAdvanced         DiagEventKind = "match_advanced"
+	DiagCommitAdvanced        DiagEventKind = "commit_advanced"
+	DiagConsumerCompleted     DiagEventKind = "consumer_completed"
+	DiagStepDown              DiagEventKind = "step_down"
+	DiagStorageUnhealthy      DiagEventKind = "storage_unhealthy"
+	DiagProposalAdmitted      DiagEventKind = "proposal_admitted"
+	DiagApplyAuthorized       DiagEventKind = "apply_authorized"
+	DiagWaiterTerminal        DiagEventKind = "waiter_terminal_selected"
+	DiagWaiterUnknown         DiagEventKind = "waiter_unknown_selected"
+	DiagReadBarrierAdmitted   DiagEventKind = "read_barrier_admitted"
+	DiagReadBarrierAuthorized DiagEventKind = "read_barrier_authorized"
+	DiagReadBarrierCanceled   DiagEventKind = "read_barrier_canceled"
 )
 
 // DiagEvent captures bounded structural metadata (never raw command secrets or balances).
@@ -240,6 +274,7 @@ type Effects struct {
 	NewElectionTimer *TimerSchedule
 	NewHeartbeatDue  *uint64
 	ResolvedWaiters  []WaiterResolution
+	ResolvedBarriers []BarrierWaiterResolution
 	WakeConsumer     bool
 	Events           []DiagEvent
 }
@@ -273,6 +308,7 @@ type EngineStatus struct {
 	VotesGranted              []string     `json:"votes_granted,omitempty"`
 	Peers                     []PeerStatus `json:"peers"`
 	PendingWaiters            int          `json:"pending_waiters"`
+	PendingBarriers           int          `json:"pending_barriers"`
 	ConsumerAttached          bool         `json:"consumer_attached"`
 	ConsumerMode              string       `json:"consumer_mode"`
 	ConsumerFailed            bool         `json:"consumer_failed,omitempty"`

@@ -35,6 +35,7 @@ type RuntimeOptions struct {
 	ClientWriteTimeout   time.Duration
 	TxnHandler           http.HandlerFunc
 	ReadHandler          http.HandlerFunc
+	ReadV2Handler        http.HandlerFunc
 	ClientMaxReadConc    int
 	ClientMaxReadBudget  int64
 }
@@ -173,6 +174,7 @@ func NewTransportRuntime(cfg config.ClusterConfig, localNodeID string, opts Runt
 		MaxReadBudgetBytes: opts.ClientMaxReadBudget,
 		TxnHandler:         opts.TxnHandler,
 		ReadHandler:        opts.ReadHandler,
+		ReadV2Handler:      opts.ReadV2Handler,
 	})
 	clientWriteTimeout := trCfg.AttemptTimeout() + 2*time.Second
 	if opts.ClientWriteTimeout > 0 {

@@ -18,6 +18,7 @@ import (
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/readsvc"
 	"veritydb/internal/session"
 	"veritydb/internal/statemachine"
 	"veritydb/internal/transport"
@@ -54,10 +55,13 @@ type ConsensusOptions struct {
 	EnableStateMachine     bool
 	StateMachineHooks      *statemachine.TestHooks
 	ResponseHooks          *ResponseHooks
+	ReadServiceHooks       *readsvc.ServiceHooks
 	MaxEntriesPerBatch     int
 	MaxRetainedEntries     int
 	MaxRetainedBytes       int64
 	MaxPendingWaiters      int
+	MaxPendingBarriers     int
+	MaxReadWorkers         int
 	MaxProposalQueueBytes  int
 	ClientMaxHandlers      int
 	ClientMaxConnections   int
@@ -66,6 +70,8 @@ type ConsensusOptions struct {
 	MaxReadResponseBytes   int
 	MaxReadConcurrency     int
 	MaxReadResponseBudget  int64
+	ReadDefaultTimeout     time.Duration
+	ReadMaxTimeout         time.Duration
 	ElectionMinMS          uint64
 	ElectionMaxMS          uint64
 	HeartbeatMS            uint64
@@ -169,6 +175,8 @@ type ConsensusRuntime struct {
 	node     *raft.Node
 	cons     *raft.TranscriptConsumer
 	sm       *statemachine.Machine
+	readSvc  *readsvc.Service
+	notifier atomic.Pointer[readsvc.VersionNotifier]
 
 	waitTimeout          time.Duration
 	maxReadResponseBytes int
@@ -287,6 +295,7 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 			ClientMaxReadBudget:  opts.MaxReadResponseBudget,
 			TxnHandler:           cr.handleReplicatedTxn,
 			ReadHandler:          cr.handleReplicatedRead,
+			ReadV2Handler:        cr.handleReadV2,
 		}
 	} else {
 		rtOpts = RuntimeOptions{
@@ -367,6 +376,7 @@ func (c *ConsensusRuntime) Start() error {
 		ResolveWaitersOnApply:    resolveOnApply,
 		RequireLeaderNoopApplied: reqLeaderNoop,
 		MaxPendingWaiters:        maxWaiters,
+		MaxPendingBarriers:       c.opts.MaxPendingBarriers,
 		MaxProposalQueueBytes:    maxPropBytes,
 		MaxEntriesPerBatch:       c.opts.MaxEntriesPerBatch,
 		ElectionMinMS:            c.opts.ElectionMinMS,
@@ -374,6 +384,11 @@ func (c *ConsensusRuntime) Start() error {
 		HeartbeatMS:              c.opts.HeartbeatMS,
 		RetryMS:                  c.opts.RetryMS,
 		EventSink:                c.opts.EventSink,
+		OnAppliedBoundary: func(inc, boundary uint64) {
+			if n := c.notifier.Load(); n != nil {
+				n.Advance(inc, boundary)
+			}
+		},
 	})
 	if err != nil {
 		_ = c.rt.Close()
@@ -381,6 +396,33 @@ func (c *ConsensusRuntime) Start() error {
 		c.closed = true
 		c.mu.Unlock()
 		return err
+	}
+	if c.opts.EnableStateMachine && c.sm != nil {
+		svc, serr := readsvc.NewService(readsvc.ServiceOptions{
+			ClusterID:              c.cfg.ClusterID.String(),
+			NodeID:                 c.nodeID,
+			Incarnation:            c.opts.Incarnation,
+			Limits:                 c.cfg.Limits,
+			Barriers:               node,
+			Roots:                  c.sm,
+			MaxStrongWaiters:       c.opts.MaxPendingBarriers,
+			MaxReadWorkers:         c.opts.MaxReadWorkers,
+			MaxRespBytes:           c.maxReadResponseBytes,
+			MaxAggregateRespBudget: c.opts.MaxReadResponseBudget,
+			DefaultTimeout:         c.opts.ReadDefaultTimeout,
+			MaxTimeout:             c.opts.ReadMaxTimeout,
+			Hooks:                  c.opts.ReadServiceHooks,
+		})
+		if serr != nil {
+			_ = node.Close(context.Background())
+			_ = c.rt.Close()
+			_ = c.store.Close()
+			c.closed = true
+			c.mu.Unlock()
+			return serr
+		}
+		c.readSvc = svc
+		c.notifier.Store(svc.Notifier())
 	}
 	c.node = node
 	c.delegate.target.Store(node)
@@ -406,6 +448,9 @@ func (c *ConsensusRuntime) triggerFatal(err error) {
 	if c.sm != nil {
 		_ = c.sm.MarkFatal(err)
 	}
+	if c.readSvc != nil {
+		c.readSvc.MarkFatal(err)
+	}
 	c.mu.Lock()
 	first := c.fatalErr == nil
 	if first {
@@ -414,6 +459,9 @@ func (c *ConsensusRuntime) triggerFatal(err error) {
 	c.mu.Unlock()
 	c.stopping.Store(true)
 	c.drainCancel()
+	if c.readSvc != nil {
+		c.readSvc.Close()
+	}
 	if first {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -482,17 +530,18 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			"raft-consensus",
 			"consensus-durable-storage",
 			"replicated-state-machine-v1",
+			"durable-session-dedup-v1",
 			"transactions-post-v1",
 			"reads-local-and-historical-v1",
+			"reads-linearizable-v2",
+			"reads-at-version-v2",
+			"reads-local-v2",
 			"health-live",
 			"health-transport-ready",
 			"health-ready-local-eligibility",
 			"status",
 		}
 		st.UnsupportedCapabilities = []string{
-			"durable-session-dedup (Phase 08)",
-			"strong-reads (Phase 09)",
-			"linearizable-read-barriers (Phase 09)",
 			"install-snapshot (Phase 10)",
 			"log-compaction (Phase 11)",
 			"cluster-launcher-and-session-sdk (Phase 12)",
@@ -513,8 +562,6 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		st.UnsupportedCapabilities = []string{
 			"transactions (Phase 07 - use verityd serve)",
 			"replicated-state-machine (Phase 07 - use verityd serve)",
-			"durable-session-dedup (Phase 08)",
-			"strong-reads (Phase 09)",
 			"install-snapshot (Phase 10)",
 			"log-compaction (Phase 11)",
 		}
@@ -567,6 +614,9 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 	st.LocalReadReady = engSt.LocalReadReady
 	st.Recovering = recovering
 	st.LeaderAdmissionReady = engSt.LeaderAdmissionReady
+	if c.readSvc != nil && engSt.Healthy && !engSt.ConsumerFailed && engSt.LeaderAdmissionReady && fatalErr == nil && !c.stopping.Load() {
+		st.StrongReadReady = true
+	}
 	st.Consensus = &ConsensusStatus{
 		Incarnation:               protocol.Uint64String(engSt.Incarnation),
 		Healthy:                   engSt.Healthy && !engSt.ConsumerFailed,
@@ -616,6 +666,7 @@ func (c *ConsensusRuntime) Store() *raftstore.Store {
 	return c.store
 }
 func (c *ConsensusRuntime) Machine() *statemachine.Machine           { return c.sm }
+func (c *ConsensusRuntime) ReadService() *readsvc.Service            { return c.readSvc }
 func (c *ConsensusRuntime) Transcript() *raft.TranscriptConsumer     { return c.cons }
 func (c *ConsensusRuntime) RecoveryReport() raftstore.RecoveryReport { return c.recovery }
 func (c *ConsensusRuntime) ClientAddr() string                       { return c.rt.ClientAddr() }
@@ -655,6 +706,9 @@ func (c *ConsensusRuntime) Shutdown(ctx context.Context) error {
 
 	c.stopping.Store(true)
 	c.drainCancel()
+	if c.readSvc != nil {
+		c.readSvc.Close()
+	}
 
 	var errs []error
 	if rt != nil && !rtDone {
