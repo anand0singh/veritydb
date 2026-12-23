@@ -1379,9 +1379,9 @@ func TestP07API06Through08PortRollbackShutdownAndFutureSurfaces(t *testing.T) {
 	h.startAllServe()
 	leader := h.waitReadyLeader("", 8*time.Second)
 
-	// P07-API-08: Verify status flags + nonexistent future/fixture/compaction/snapshot routes on live verityd serve!
-	if leader.ClusterWriteReady || leader.StrongReadReady {
-		t.Fatalf("P07-API-08 forbidden ready claim: %+v", leader)
+	// P07-API-08 (updated Phase 09): ClusterWriteReady remains false; StrongReadReady is true only on healthy admission-ready leader.
+	if leader.ClusterWriteReady || !leader.StrongReadReady {
+		t.Fatalf("P07-API-08/P09 unexpected ready claim: %+v", leader)
 	}
 	for _, tc := range []struct {
 		method string
