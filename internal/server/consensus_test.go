@@ -188,20 +188,37 @@ func TestConsensusRuntimeShutdownTimeoutPreservesStoreLock(t *testing.T) {
 		ElectionTimeoutMaxMS: 180,
 	}
 	root := t.TempDir()
+	peerLns := make([]net.Listener, len(cfg.Members))
+	clientLns := make([]net.Listener, len(cfg.Members))
+	t.Cleanup(func() {
+		for _, l := range peerLns {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+		for _, l := range clientLns {
+			if l != nil {
+				_ = l.Close()
+			}
+		}
+	})
 	for i := range cfg.Members {
 		cfg.Members[i].DataDir = filepath.Join(root, cfg.Members[i].NodeID)
 		pLn, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		peerLns[i] = pLn
 		cfg.Members[i].PeerAddr = pLn.Addr().String()
-		_ = pLn.Close()
+
 		cLn, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		clientLns[i] = cLn
 		cfg.Members[i].ClientAddr = cLn.Addr().String()
-		_ = cLn.Close()
+	}
+	for i := range cfg.Members {
 		st, err := raftstore.Init(cfg.Members[i].DataDir, cfg, cfg.Members[i].NodeID, raftstore.Options{})
 		if err != nil {
 			t.Fatal(err)
@@ -216,7 +233,11 @@ func TestConsensusRuntimeShutdownTimeoutPreservesStoreLock(t *testing.T) {
 
 	rts := make([]*server.ConsensusRuntime, 3)
 	for i, m := range cfg.Members {
-		opts := server.ConsensusOptions{DataDir: m.DataDir}
+		opts := server.ConsensusOptions{
+			DataDir:        m.DataDir,
+			PeerListener:   peerLns[i],
+			ClientListener: clientLns[i],
+		}
 		if i == 2 {
 			opts.Consumer = gCons
 		}
