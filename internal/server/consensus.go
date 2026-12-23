@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
@@ -16,32 +17,70 @@ import (
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/statemachine"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 	"veritydb/pkg/protocol"
 )
 
-// ConsensusOptions configures a consensus-only VerityDB runtime (Phase 06).
-// Public /v1/transactions and /v1/read remain unsupported (501 ERR_NOT_IMPLEMENTED)
-// and /health/ready remains 503 STATE_MACHINE_NOT_IMPLEMENTED until Phase 07/09.
+const (
+	defaultRSMMaxPendingWaiters     = 64
+	defaultRSMMaxProposalQueueBytes = 32 << 20
+	defaultRSMClientHandlers        = 128
+	defaultRSMClientConnections     = 256
+	defaultRSMReadResponseBytes     = statemachine.DefaultReplicatedReadResponseBytes
+	defaultRSMClientWaitTimeout     = 10 * time.Second
+	defaultRSMHTTPWriteTimeout      = 35 * time.Second
+)
+
+// ResponseHooks provides test-only HTTP write timing hooks (used exclusively in tests and fixtures, never verityd).
+type ResponseHooks struct {
+	OnBeforeTxnResponseWrite func(token raft.ProposalToken, appliedVersion uint64)
+}
+
+// ConsensusOptions configures either consensus-only mode (Phase 06) or full replicated-rsm mode (Phase 07).
 type ConsensusOptions struct {
-	DataDir            string
-	FS                 fsutil.FS
-	PeerListener       net.Listener
-	ClientListener     net.Listener
-	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger             *slog.Logger
-	Incarnation        uint64
-	Consumer           raft.CommitConsumer
-	ConsumerMode       string
-	MaxEntriesPerBatch int
-	MaxRetainedEntries int
-	MaxRetainedBytes   int64
-	ElectionMinMS      uint64
-	ElectionMaxMS      uint64
-	HeartbeatMS        uint64
-	RetryMS            uint64
-	EventSink          func(raft.DiagEvent)
+	DataDir                string
+	FS                     fsutil.FS
+	PeerListener           net.Listener
+	ClientListener         net.Listener
+	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger                 *slog.Logger
+	Incarnation            uint64
+	Consumer               raft.CommitConsumer
+	ConsumerMode           string
+	EnableStateMachine     bool
+	StateMachineHooks      *statemachine.TestHooks
+	ResponseHooks          *ResponseHooks
+	MaxEntriesPerBatch     int
+	MaxRetainedEntries     int
+	MaxRetainedBytes       int64
+	MaxPendingWaiters      int
+	MaxProposalQueueBytes  int
+	ClientMaxHandlers      int
+	ClientMaxConnections   int
+	ClientWaitTimeout      time.Duration
+	ClientWriteTimeout     time.Duration
+	MaxReadResponseBytes   int
+	MaxReadConcurrency     int
+	MaxReadResponseBudget  int64
+	ElectionMinMS          uint64
+	ElectionMaxMS          uint64
+	HeartbeatMS            uint64
+	RetryMS                uint64
+	EventSink              func(raft.DiagEvent)
+	OnResponseWriteAttempt func(ev ResponseWriteEvent)
+}
+
+// ResponseWriteEvent instruments client response writes without exposing user payload values.
+type ResponseWriteEvent struct {
+	NodeID         string `json:"node_id"`
+	Incarnation    uint64 `json:"incarnation"`
+	AttemptID      string `json:"attempt_id,omitempty"`
+	Classification string `json:"classification"`
+	Term           uint64 `json:"term,omitempty"`
+	Index          uint64 `json:"index,omitempty"`
+	StatusCode     int    `json:"status_code"`
 }
 
 type peerDelegate struct {
@@ -56,8 +95,63 @@ func (d *peerDelegate) HandlePeerRequest(ctx context.Context, req transport.Inbo
 	return n.HandlePeerRequest(ctx, req)
 }
 
+type rsmConsumerBridge struct {
+	runtime *ConsensusRuntime
+	machine *statemachine.Machine
+}
+
+func (b *rsmConsumerBridge) ConsumeCommitted(rec raft.CommitRecord) error {
+	return b.ConsumeCommittedResult(rec, rec.CommitWatermark).Err
+}
+
+func (b *rsmConsumerBridge) ConsumeCommittedResult(rec raft.CommitRecord, commitWatermark uint64) raft.CommitAck {
+	if commitWatermark == 0 {
+		commitWatermark = rec.Index
+	}
+	comp, err := b.machine.ApplyCommitted(statemachine.CommitDelivery{
+		Incarnation:     rec.Incarnation,
+		Index:           rec.Index,
+		Term:            rec.Term,
+		Kind:            rec.Kind,
+		Payload:         rec.Payload,
+		PayloadSHA256:   rec.PayloadSHA256,
+		CommitWatermark: commitWatermark,
+	})
+	ack := raft.CommitAck{
+		Incarnation:    rec.Incarnation,
+		Index:          rec.Index,
+		Term:           rec.Term,
+		PayloadSHA256:  rec.PayloadSHA256,
+		AppliedVersion: comp.AppliedVersion,
+		Err:            err,
+	}
+	if err != nil {
+		b.runtime.triggerFatal(err)
+		return ack
+	}
+	if comp.HasTerminal {
+		var f *raft.AppliedFailureDetail
+		if comp.Terminal.HasFailure && comp.Terminal.Failure != nil {
+			f = &raft.AppliedFailureDetail{
+				Section: string(comp.Terminal.Failure.Section),
+				Index:   comp.Terminal.Failure.Index,
+				Reason:  string(comp.Terminal.Failure.Reason),
+			}
+		}
+		ack.Outcome = raft.AppliedTxnOutcome{
+			HasResult:        true,
+			Code:             comp.Terminal.Code,
+			OutcomeVersion:   uint64(comp.Terminal.OutcomeVersion),
+			HasFailure:       comp.Terminal.HasFailure,
+			Failure:          f,
+			EffectiveChanges: comp.Terminal.EffectiveChanges,
+		}
+	}
+	return ack
+}
+
 // ConsensusRuntime supervises the validated durable Raft store, dual HTTP listeners,
-// and single-owner Raft Node runtime under "consensus-only" mode without any KV execution.
+// single-owner Raft Node runtime, and (when EnableStateMachine is true) the replicated transactional Machine.
 type ConsensusRuntime struct {
 	cfg      config.ClusterConfig
 	nodeID   string
@@ -68,9 +162,17 @@ type ConsensusRuntime struct {
 	rt       *TransportRuntime
 	node     *raft.Node
 	cons     *raft.TranscriptConsumer
+	sm       *statemachine.Machine
+
+	waitTimeout          time.Duration
+	maxReadResponseBytes int
+	drainCtx             context.Context
+	drainCancel          context.CancelFunc
 
 	mu          sync.Mutex
 	started     bool
+	stopping    atomic.Bool
+	fatalErr    error
 	rtClosed    bool
 	nodeClosed  bool
 	storeClosed bool
@@ -108,34 +210,96 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 	opts.Incarnation = inc
 	opts.DataDir = dataDir
 
-	cr := &ConsensusRuntime{
-		cfg:      cfg,
-		nodeID:   localNodeID,
-		opts:     opts,
-		delegate: &peerDelegate{},
-		store:    st,
-		recovery: rep,
+	drainCtx, drainCancel := context.WithCancel(context.Background())
+	waitTimeout := opts.ClientWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultRSMClientWaitTimeout
+	}
+	maxReadResp := opts.MaxReadResponseBytes
+	if maxReadResp <= 0 {
+		maxReadResp = defaultRSMReadResponseBytes
 	}
 
-	rtOpts := RuntimeOptions{
-		PeerHandler:    cr.delegate,
-		PeerListener:   opts.PeerListener,
-		ClientListener: opts.ClientListener,
-		DialContext:    opts.DialContext,
-		Logger:         opts.Logger,
-		StatusHook:     cr.enrichStatus,
+	cr := &ConsensusRuntime{
+		cfg:                  cfg,
+		nodeID:               localNodeID,
+		opts:                 opts,
+		delegate:             &peerDelegate{},
+		store:                st,
+		recovery:             rep,
+		waitTimeout:          waitTimeout,
+		maxReadResponseBytes: maxReadResp,
+		drainCtx:             drainCtx,
+		drainCancel:          drainCancel,
 	}
+
+	var rtOpts RuntimeOptions
+	if opts.EnableStateMachine {
+		sm, serr := statemachine.NewMachine(statemachine.Options{
+			Incarnation:          inc,
+			Limits:               cfg.Limits,
+			MaxReadResponseBytes: maxReadResp,
+			Hooks:                opts.StateMachineHooks,
+		})
+		if serr != nil {
+			_ = st.Close()
+			drainCancel()
+			return nil, serr
+		}
+		cr.sm = sm
+
+		maxHandlers := opts.ClientMaxHandlers
+		if maxHandlers <= 0 {
+			maxHandlers = defaultRSMClientHandlers
+		}
+		maxConns := opts.ClientMaxConnections
+		if maxConns <= 0 {
+			maxConns = defaultRSMClientConnections
+		}
+		writeTimeout := opts.ClientWriteTimeout
+		if writeTimeout <= 0 {
+			writeTimeout = defaultRSMHTTPWriteTimeout
+		}
+		rtOpts = RuntimeOptions{
+			PeerHandler:          cr.delegate,
+			PeerListener:         opts.PeerListener,
+			ClientListener:       opts.ClientListener,
+			DialContext:          opts.DialContext,
+			Logger:               opts.Logger,
+			StatusHook:           cr.enrichStatus,
+			ModeLabel:            "replicated-rsm",
+			ClientMaxInFlight:    maxHandlers,
+			ClientMaxConnections: maxConns,
+			ClientWriteTimeout:   writeTimeout,
+			ClientMaxReadConc:    opts.MaxReadConcurrency,
+			ClientMaxReadBudget:  opts.MaxReadResponseBudget,
+			TxnHandler:           cr.handleReplicatedTxn,
+			ReadHandler:          cr.handleReplicatedRead,
+		}
+	} else {
+		rtOpts = RuntimeOptions{
+			PeerHandler:    cr.delegate,
+			PeerListener:   opts.PeerListener,
+			ClientListener: opts.ClientListener,
+			DialContext:    opts.DialContext,
+			Logger:         opts.Logger,
+			StatusHook:     cr.enrichStatus,
+			ModeLabel:      "consensus-only",
+		}
+	}
+
 	rt, err := NewTransportRuntime(cfg, localNodeID, rtOpts)
 	if err != nil {
 		_ = st.Close()
+		drainCancel()
 		return nil, err
 	}
 	cr.rt = rt
 	return cr, nil
 }
 
-// Start launches the single-owner Raft Node and binds the peer and client HTTP listeners.
-// On any startup error, Start rolls back the Node, TransportRuntime, and exclusive Store lock cleanly.
+// Start launches the single-owner Raft Node (and RSM worker when enabled) and binds HTTP listeners.
+// On any startup error, Start rolls back Node, TransportRuntime, and exclusive Store lock cleanly.
 func (c *ConsensusRuntime) Start() error {
 	c.mu.Lock()
 	if c.started {
@@ -149,10 +313,29 @@ func (c *ConsensusRuntime) Start() error {
 
 	cons := c.opts.Consumer
 	consMode := c.opts.ConsumerMode
-	allowNoCons := false
-	if cons == nil {
-		// Standard verityd consensus-only runtime attaches an internal ordered Phase 06 diagnostic
-		// transcript consumer until Phase 07 RSM replaces it with deterministic MVCC application.
+	var maxWaiters int
+	var maxPropBytes int
+	resolveOnApply := false
+	reqLeaderNoop := false
+
+	if c.opts.EnableStateMachine {
+		if cons == nil {
+			cons = &rsmConsumerBridge{runtime: c, machine: c.sm}
+			if consMode == "" {
+				consMode = "replicated-rsm"
+			}
+		}
+		resolveOnApply = true
+		reqLeaderNoop = true
+		maxWaiters = c.opts.MaxPendingWaiters
+		if maxWaiters <= 0 {
+			maxWaiters = defaultRSMMaxPendingWaiters
+		}
+		maxPropBytes = c.opts.MaxProposalQueueBytes
+		if maxPropBytes <= 0 {
+			maxPropBytes = defaultRSMMaxProposalQueueBytes
+		}
+	} else if cons == nil {
 		tc := raft.NewTranscriptConsumer()
 		c.cons = tc
 		cons = tc
@@ -162,20 +345,23 @@ func (c *ConsensusRuntime) Start() error {
 	}
 
 	node, err := raft.NewNode(raft.NodeConfig{
-		Cluster:            c.cfg,
-		LocalNodeID:        c.nodeID,
-		Incarnation:        c.opts.Incarnation,
-		Store:              c.store,
-		Caller:             c.rt.PeerClient(),
-		Consumer:           cons,
-		ConsumerMode:       consMode,
-		AllowNoConsumer:    allowNoCons,
-		MaxEntriesPerBatch: c.opts.MaxEntriesPerBatch,
-		ElectionMinMS:      c.opts.ElectionMinMS,
-		ElectionMaxMS:      c.opts.ElectionMaxMS,
-		HeartbeatMS:        c.opts.HeartbeatMS,
-		RetryMS:            c.opts.RetryMS,
-		EventSink:          c.opts.EventSink,
+		Cluster:                  c.cfg,
+		LocalNodeID:              c.nodeID,
+		Incarnation:              c.opts.Incarnation,
+		Store:                    c.store,
+		Caller:                   c.rt.PeerClient(),
+		Consumer:                 cons,
+		ConsumerMode:             consMode,
+		ResolveWaitersOnApply:    resolveOnApply,
+		RequireLeaderNoopApplied: reqLeaderNoop,
+		MaxPendingWaiters:        maxWaiters,
+		MaxProposalQueueBytes:    maxPropBytes,
+		MaxEntriesPerBatch:       c.opts.MaxEntriesPerBatch,
+		ElectionMinMS:            c.opts.ElectionMinMS,
+		ElectionMaxMS:            c.opts.ElectionMaxMS,
+		HeartbeatMS:              c.opts.HeartbeatMS,
+		RetryMS:                  c.opts.RetryMS,
+		EventSink:                c.opts.EventSink,
 	})
 	if err != nil {
 		_ = c.rt.Close()
@@ -201,47 +387,141 @@ func (c *ConsensusRuntime) Start() error {
 	return nil
 }
 
-func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
-	st.Mode = "consensus-only"
-	st.ClusterWriteReady = false
-	st.StrongReadReady = false
-	st.SupportedCapabilities = []string{
-		"peer-transport-vdbrpc01-v1",
-		"peer-probe",
-		"raft-consensus",
-		"consensus-durable-storage",
-		"health-live",
-		"health-transport-ready",
-		"status",
+func (c *ConsensusRuntime) triggerFatal(err error) {
+	if err == nil {
+		return
 	}
-	st.UnsupportedCapabilities = []string{
-		"transactions (Phase 07)",
-		"replicated-state-machine (Phase 07)",
-		"durable-session-dedup (Phase 08)",
-		"strong-reads (Phase 09)",
-		"install-snapshot (Phase 10)",
-		"log-compaction (Phase 11)",
+	if c.sm != nil {
+		_ = c.sm.MarkFatal(err)
+	}
+	c.mu.Lock()
+	first := c.fatalErr == nil
+	if first {
+		c.fatalErr = err
+	}
+	c.mu.Unlock()
+	c.stopping.Store(true)
+	c.drainCancel()
+	if first {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = c.Shutdown(ctx)
+		}()
+	}
+}
+
+func (c *ConsensusRuntime) sampleCoherentRSM(node *raft.Node, ctx context.Context) (engSt raft.EngineStatus, pubApplied uint64, appliedTerm uint64, err error) {
+	if c.sm == nil {
+		engSt, err = node.Status(ctx)
+		return engSt, 0, 0, err
+	}
+	for attempt := 0; attempt < 6; attempt++ {
+		pubBefore, termBefore, smErr := c.sm.PublishedApplied()
+		if smErr != nil {
+			engSt, _ = node.Status(ctx)
+			return engSt, 0, 0, smErr
+		}
+		engSt, err = node.Status(ctx)
+		if err != nil {
+			return engSt, pubBefore, termBefore, err
+		}
+		pubAfter, termAfter, smErrAfter := c.sm.PublishedApplied()
+		if smErrAfter != nil {
+			return engSt, 0, 0, smErrAfter
+		}
+		if pubBefore == pubAfter && termBefore == termAfter &&
+			engSt.ConsumedIndex <= pubAfter &&
+			pubAfter <= engSt.CommitIndex &&
+			(pubAfter-engSt.ConsumedIndex) <= 1 {
+			return engSt, pubAfter, termAfter, nil
+		}
+	}
+	// Fallback single sample bounded by commit/consumed monotonicity check.
+	pub, term, _ := c.sm.PublishedApplied()
+	engSt, err = node.Status(ctx)
+	return engSt, pub, term, err
+}
+
+func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
+	if c.opts.EnableStateMachine {
+		st.Mode = "replicated-rsm"
+		st.ClusterWriteReady = false
+		st.StrongReadReady = false
+		st.SupportedCapabilities = []string{
+			"peer-transport-vdbrpc01-v1",
+			"peer-probe",
+			"raft-consensus",
+			"consensus-durable-storage",
+			"replicated-state-machine-v1",
+			"transactions-post-v1",
+			"reads-local-and-historical-v1",
+			"health-live",
+			"health-transport-ready",
+			"health-ready-local-eligibility",
+			"status",
+		}
+		st.UnsupportedCapabilities = []string{
+			"durable-session-dedup (Phase 08)",
+			"strong-reads (Phase 09)",
+			"linearizable-read-barriers (Phase 09)",
+			"install-snapshot (Phase 10)",
+			"log-compaction (Phase 11)",
+			"cluster-launcher-and-session-sdk (Phase 12)",
+		}
+	} else {
+		st.Mode = "consensus-only"
+		st.ClusterWriteReady = false
+		st.StrongReadReady = false
+		st.SupportedCapabilities = []string{
+			"peer-transport-vdbrpc01-v1",
+			"peer-probe",
+			"raft-consensus",
+			"consensus-durable-storage",
+			"health-live",
+			"health-transport-ready",
+			"status",
+		}
+		st.UnsupportedCapabilities = []string{
+			"transactions (Phase 07 - use verityd serve)",
+			"replicated-state-machine (Phase 07 - use verityd serve)",
+			"durable-session-dedup (Phase 08)",
+			"strong-reads (Phase 09)",
+			"install-snapshot (Phase 10)",
+			"log-compaction (Phase 11)",
+		}
 	}
 
 	c.mu.Lock()
 	node := c.node
 	store := c.store
+	fatalErr := c.fatalErr
 	c.mu.Unlock()
+	if fatalErr != nil || c.stopping.Load() {
+		st.Live = false
+		st.TransportReady = false
+		st.LocalReadReady = false
+		st.LeaderAdmissionReady = false
+	}
 	if node == nil || store == nil {
 		st.TransportReady = false
 		return st
 	}
 
 	idDig, vDig, gen := node.StoreSummary()
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	engSt, err := node.Status(ctx)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	engSt, pubApplied, appliedTerm, err := c.sampleCoherentRSM(node, ctx)
 	cancel()
 	if err != nil {
 		st.TransportReady = false
+		st.LocalReadReady = false
+		st.LeaderAdmissionReady = false
 		return st
 	}
-	if !engSt.Healthy {
+	if !engSt.Healthy || (c.opts.EnableStateMachine && engSt.ConsumerFailed) {
 		st.TransportReady = false
+		engSt.LocalReadReady = false
+		engSt.LeaderAdmissionReady = false
 	}
 
 	peers := make([]ConsensusPeerStatus, 0, len(engSt.Peers))
@@ -255,9 +535,13 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			ConsecutiveErrs: protocol.Uint64String(p.ConsecutiveErrs),
 		})
 	}
+	recovering := !engSt.LocalReadReady
+	st.LocalReadReady = engSt.LocalReadReady
+	st.Recovering = recovering
+	st.LeaderAdmissionReady = engSt.LeaderAdmissionReady
 	st.Consensus = &ConsensusStatus{
 		Incarnation:               protocol.Uint64String(engSt.Incarnation),
-		Healthy:                   engSt.Healthy,
+		Healthy:                   engSt.Healthy && !engSt.ConsumerFailed,
 		UnhealthyReason:           engSt.UnhealthyReason,
 		Role:                      string(engSt.Role),
 		CurrentTerm:               protocol.Uint64String(engSt.CurrentTerm),
@@ -273,7 +557,14 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		LastLogTerm:               protocol.Uint64String(engSt.LastLogTerm),
 		CommitIndex:               protocol.Uint64String(engSt.CommitIndex),
 		ConsumedIndex:             protocol.Uint64String(engSt.ConsumedIndex),
+		PublishedAppliedIndex:     protocol.Uint64String(pubApplied),
+		AppliedTerm:               protocol.Uint64String(appliedTerm),
+		CurrentTermNoopIndex:      protocol.Uint64String(engSt.CurrentTermNoopIndex),
+		RecoveryTargetIndex:       protocol.Uint64String(engSt.RecoveryTargetIndex),
 		CurrentTermEntryCommitted: engSt.CurrentTermEntryCommitted,
+		LocalReadReady:            engSt.LocalReadReady,
+		LeaderAdmissionReady:      engSt.LeaderAdmissionReady,
+		Recovering:                recovering,
 		ConsumerMode:              engSt.ConsumerMode,
 		ConsumerFailed:            engSt.ConsumerFailed,
 		LeaderGen:                 protocol.Uint64String(engSt.LeaderGen),
@@ -296,16 +587,30 @@ func (c *ConsensusRuntime) Store() *raftstore.Store {
 	defer c.mu.Unlock()
 	return c.store
 }
+func (c *ConsensusRuntime) Machine() *statemachine.Machine           { return c.sm }
 func (c *ConsensusRuntime) Transcript() *raft.TranscriptConsumer     { return c.cons }
 func (c *ConsensusRuntime) RecoveryReport() raftstore.RecoveryReport { return c.recovery }
 func (c *ConsensusRuntime) ClientAddr() string                       { return c.rt.ClientAddr() }
 func (c *ConsensusRuntime) PeerAddr() string                         { return c.rt.PeerAddr() }
-func (c *ConsensusRuntime) FatalErr() error                          { return c.rt.FatalErr() }
 func (c *ConsensusRuntime) StatusSnapshot() ClientStatus             { return c.rt.StatusSnapshot() }
 
-// Shutdown cleanly closes HTTP servers, drains Raft goroutines/workers, and ONLY THEN closes
-// the durable store releasing the exclusive LOCK. If ctx expires while Raft workers are still
-// running, Store remains open under lock until a subsequent Shutdown/Close observes worker exit.
+func (c *ConsensusRuntime) FatalErr() error {
+	c.mu.Lock()
+	fe := c.fatalErr
+	c.mu.Unlock()
+	if fe != nil {
+		return fe
+	}
+	if c.sm != nil {
+		if se := c.sm.FatalErr(); se != nil {
+			return se
+		}
+	}
+	return c.rt.FatalErr()
+}
+
+// Shutdown drains pending HTTP client admissions/waiters safely, closes HTTP servers,
+// waits for Raft and state-machine workers to exit, and ONLY THEN closes Store releasing LOCK.
 func (c *ConsensusRuntime) Shutdown(ctx context.Context) error {
 	c.mu.Lock()
 	if c.closed {
@@ -319,6 +624,9 @@ func (c *ConsensusRuntime) Shutdown(ctx context.Context) error {
 	nodeDone := c.nodeClosed
 	storeDone := c.storeClosed
 	c.mu.Unlock()
+
+	c.stopping.Store(true)
+	c.drainCancel()
 
 	var errs []error
 	if rt != nil && !rtDone {
@@ -372,3 +680,4 @@ func (c *ConsensusRuntime) Close() error {
 }
 
 var _ = sha256.Size
+var _ = fmt.Sprintf

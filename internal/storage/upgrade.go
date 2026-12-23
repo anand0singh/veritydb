@@ -660,7 +660,10 @@ func computeRootStreamingDigests(root *mvcc.Root) (diagDigest [32]byte, histDige
 	}
 	copy(diagDigest[:], dh.Sum(nil))
 
-	rv := &ReadView{root: root, version: boundary, retentionFloor: root.RetentionFloor()}
+	rv, err := mvcc.NewReadView(root, mvcc.ReadViewOptions{Version: &boundary})
+	if err != nil {
+		return diagDigest, histDigest, err
+	}
 	hSum, err := rv.ExportHistoryTo(io.Discard)
 	if err != nil {
 		return diagDigest, histDigest, err

@@ -83,6 +83,9 @@ type Engine struct {
 	consumerInflightIdx       uint64
 	consumerFailed            bool
 	currentTermEntryCommitted bool
+	currentTermNoopIndex      uint64
+	recoveryTargetIndex       uint64
+	localReadReady            bool
 
 	timerGen         uint64
 	electionDeadline uint64
@@ -217,6 +220,8 @@ func (e *Engine) failClosedLocked(now uint64, reason string, err error, eff *Eff
 	e.timerGen++
 	e.electionGen++
 	e.leaderGen++
+	e.currentTermNoopIndex = 0
+	e.localReadReady = false
 	e.cancelLeaderAttemptsLocked()
 	e.resolveAllWaitersUnknownLocked(model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "raft", reason, err), eff)
 	hs := e.store.HardState()
@@ -258,11 +263,15 @@ func (e *Engine) resolveAllWaitersUnknownLocked(err error, eff *Effects) {
 		eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
 			WaiterID: id,
 			Result: ProposalResult{
-				Token:   w.token,
-				Outcome: ProposalUnknown,
-				Err:     err,
+				Token:    w.token,
+				Admitted: true,
+				Outcome:  ProposalUnknown,
+				Err:      err,
 			},
 		})
+		if e.cfg.ResolveWaitersOnApply {
+			e.emitDiag(eff, 0, DiagWaiterUnknown, w.token.Term, w.token.Index, "", hex.EncodeToString(w.token.CommandSHA256[:8]), "unknown_waiter")
+		}
 	}
 }
 
@@ -287,6 +296,7 @@ func (e *Engine) stepDownLocked(now uint64, newTerm uint64, clearHint bool, reas
 		eff.CancelLeader = true
 		e.cancelLeaderAttemptsLocked()
 		e.currentTermEntryCommitted = false
+		e.currentTermNoopIndex = 0
 		e.resolveAllWaitersUnknownLocked(model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
 			"leader stepped down to higher term %d before proposal commit confirmed", newTerm), eff)
 	} else if wasCand {
@@ -514,6 +524,7 @@ func (e *Engine) becomeLeaderLocked(now uint64, eff *Effects) {
 	eff.CancelElection = e.activeElectionKeysLocked(e.electionGen)
 
 	noopIdx := preNoop + 1
+	e.currentTermNoopIndex = noopIdx
 	for _, p := range e.peers {
 		p.matchIndex = 0
 		p.nextIndex = noopIdx
@@ -653,6 +664,7 @@ func (e *Engine) HandleAppendEntries(now uint64, srcPeer string, req wire.Append
 		}
 		if newCommit > e.commitIndex {
 			e.commitIndex = newCommit
+			e.maybePinRecoveryTargetLocked()
 			e.emitDiag(&eff, now, DiagCommitAdvanced, hs.CurrentTerm, e.commitIndex, srcPeer, "", "follower")
 			if e.cfg.ConsumerAttached && !e.consumerFailed {
 				eff.WakeConsumer = true
@@ -782,6 +794,7 @@ func (e *Engine) recomputeLeaderCommitLocked(now uint64, eff *Effects) {
 		return
 	}
 	e.commitIndex = newCommit
+	e.maybePinRecoveryTargetLocked()
 	if t, ok := e.store.TermAt(newCommit); ok && t == hs.CurrentTerm {
 		e.currentTermEntryCommitted = true
 	}
@@ -792,6 +805,17 @@ func (e *Engine) recomputeLeaderCommitLocked(now uint64, eff *Effects) {
 	}
 	// Propagate new commit watermark promptly to idle caught-up peers cleanly.
 	e.sendAppendToPeersLocked(now, true, eff)
+}
+
+func (e *Engine) maybePinRecoveryTargetLocked() {
+	if !e.localReadReady && e.recoveryTargetIndex == 0 && e.commitIndex > 0 {
+		e.recoveryTargetIndex = e.commitIndex
+	}
+}
+
+func (e *Engine) leaderAdmissionReadyLocked() bool {
+	return e.healthy && !e.consumerFailed && e.role == RoleLeader &&
+		e.currentTermEntryCommitted && e.currentTermNoopIndex > 0 && e.consumedIndex >= e.currentTermNoopIndex
 }
 
 func (e *Engine) resolveWaitersOnCommitLocked(eff *Effects) {
@@ -807,25 +831,35 @@ func (e *Engine) resolveWaitersOnCommitLocked(eff *Effects) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	for _, id := range ids {
 		w := e.waiters[id]
-		delete(e.waiters, id)
 		entry, ok := e.store.EntryAt(w.token.Index)
 		if !ok || entry.Term != w.token.Term || entry.Kind != wire.EntryKindUserTxn || sha256.Sum256(entry.Payload) != w.token.CommandSHA256 {
+			delete(e.waiters, id)
 			eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
 				WaiterID: id,
 				Result: ProposalResult{
-					Token:   w.token,
-					Outcome: ProposalUnknown,
+					Token:    w.token,
+					Admitted: true,
+					Outcome:  ProposalUnknown,
 					Err: model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
 						"committed record at index differs from proposed entry term or content"),
 				},
 			})
+			if e.cfg.ResolveWaitersOnApply {
+				e.emitDiag(eff, 0, DiagWaiterUnknown, w.token.Term, w.token.Index, "", hex.EncodeToString(w.token.CommandSHA256[:8]), "overwritten")
+			}
 			continue
 		}
+		if e.cfg.ResolveWaitersOnApply {
+			// Phase 07 RSM waits strictly for matching root publication + AckCommit completion before resolving terminal.
+			continue
+		}
+		delete(e.waiters, id)
 		eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
 			WaiterID: id,
 			Result: ProposalResult{
-				Token:   w.token,
-				Outcome: ProposalCommitted,
+				Token:    w.token,
+				Admitted: true,
+				Outcome:  ProposalCommitted,
 			},
 		})
 	}
@@ -926,36 +960,47 @@ func (e *Engine) sendAppendToPeerLocked(now uint64, p *peerProgress, eff *Effect
 // Propose validates a canonical VDBC UserTxn payload, durably appends it on a healthy leader,
 // registers an optional exact-identity waiter before returning, and triggers peer replication.
 func (e *Engine) Propose(now uint64, cmdBytes []byte, registerWaiter bool) (ProposalToken, uint64, Effects, error) {
+	tok, wid, _, eff, err := e.ProposeTracked(now, cmdBytes, registerWaiter)
+	return tok, wid, eff, err
+}
+
+// ProposeTracked behaves identically to Propose and additionally returns appendAttempted=true only if
+// admission passed every pre-condition and entered Store.AppendEntries (so I/O errors are never reported pre-admission).
+func (e *Engine) ProposeTracked(now uint64, cmdBytes []byte, registerWaiter bool) (ProposalToken, uint64, bool, Effects, error) {
 	var eff Effects
-	if !e.healthy {
-		return ProposalToken{}, 0, eff, model.NewError(model.ErrPoisoned, model.CategoryStorage, "engine", "node consensus engine unhealthy")
+	if !e.healthy || (e.cfg.ResolveWaitersOnApply && e.consumerFailed) {
+		return ProposalToken{}, 0, false, eff, model.NewError(model.ErrPoisoned, model.CategoryStorage, "engine", "node consensus or application engine unhealthy")
 	}
 	if e.role != RoleLeader {
-		return ProposalToken{}, 0, eff, model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
+		return ProposalToken{}, 0, false, eff, model.FormatCodedError(model.ErrNotLeader, model.CategoryLeadership, "role",
 			"node %q is not leader (current_term=%d leader_hint=%q)", e.localID, e.store.HardState().CurrentTerm, e.leaderHint)
 	}
+	if e.cfg.RequireLeaderNoopApplied && !e.leaderAdmissionReadyLocked() {
+		return ProposalToken{}, 0, false, eff, model.FormatCodedError(model.ErrVersionNotApplied, model.CategoryLeadership, "readiness",
+			"leader %q has not yet committed and applied current-term no-op in term %d", e.localID, e.store.HardState().CurrentTerm)
+	}
 	if registerWaiter && len(e.waiters) >= e.cfg.MaxPendingWaiters {
-		return ProposalToken{}, 0, eff, model.FormatCodedError(model.ErrOverload, model.CategoryBackpressure, "waiters",
+		return ProposalToken{}, 0, false, eff, model.FormatCodedError(model.ErrOverload, model.CategoryBackpressure, "waiters",
 			"pending proposal waiters reached limit %d", e.cfg.MaxPendingWaiters)
 	}
 
 	limits := e.cfg.Cluster.Limits
 	cmd, err := model.DecodeUserCommand(cmdBytes, limits)
 	if err != nil {
-		return ProposalToken{}, 0, eff, err
+		return ProposalToken{}, 0, false, eff, err
 	}
 	canon, err := model.EncodeUserCommand(cmd, limits)
 	if err != nil {
-		return ProposalToken{}, 0, eff, err
+		return ProposalToken{}, 0, false, eff, err
 	}
 	if !bytesEqual(canon, cmdBytes) {
-		return ProposalToken{}, 0, eff, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "command",
+		return ProposalToken{}, 0, false, eff, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "command",
 			"proposal bytes must match canonical VDBC v1 encoding")
 	}
 
 	lastPos := e.store.LastPos()
 	if lastPos.Index >= raftstore.MaxRepresentableLogIndex {
-		return ProposalToken{}, 0, eff, model.NewError(model.ErrLimitExceeded, model.CategoryValidation, "log_index",
+		return ProposalToken{}, 0, false, eff, model.NewError(model.ErrLimitExceeded, model.CategoryValidation, "log_index",
 			"log index space exhausted before uint64 wrap")
 	}
 
@@ -970,7 +1015,7 @@ func (e *Engine) Propose(now uint64, cmdBytes []byte, registerWaiter bool) (Prop
 	}
 	if err := e.store.AppendEntries([]wire.LogEntry{entry}); err != nil {
 		e.failClosedLocked(now, "failed durable proposal append", err, &eff)
-		return ProposalToken{}, 0, eff, err
+		return ProposalToken{}, 0, true, eff, err
 	}
 	e.selfMatch = idx
 	sum := sha256.Sum256(owned)
@@ -986,9 +1031,12 @@ func (e *Engine) Propose(now uint64, cmdBytes []byte, registerWaiter bool) (Prop
 		wid = e.nextWaiterID
 		e.waiters[wid] = pendingWaiter{waiterID: wid, token: tok}
 	}
+	if e.cfg.ResolveWaitersOnApply {
+		e.emitDiag(&eff, now, DiagProposalAdmitted, hs.CurrentTerm, idx, "", hex.EncodeToString(sum[:8]), "user_txn")
+	}
 	e.emitDiag(&eff, now, DiagEntrySynced, hs.CurrentTerm, idx, "", hex.EncodeToString(sum[:8]), "user_txn")
 	e.sendAppendToPeersLocked(now, false, &eff)
-	return tok, wid, eff, nil
+	return tok, wid, true, eff, nil
 }
 
 // CancelWaiter resolves an unresolved proposal waiter with ERR_CANCELED (UNKNOWN_OUTCOME) without deleting durable entries.
@@ -1005,11 +1053,15 @@ func (e *Engine) CancelWaiter(waiterID uint64, err error) Effects {
 	eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
 		WaiterID: waiterID,
 		Result: ProposalResult{
-			Token:   w.token,
-			Outcome: ProposalUnknown,
-			Err:     err,
+			Token:    w.token,
+			Admitted: true,
+			Outcome:  ProposalUnknown,
+			Err:      err,
 		},
 	})
+	if e.cfg.ResolveWaitersOnApply {
+		e.emitDiag(&eff, 0, DiagWaiterUnknown, w.token.Term, w.token.Index, "", hex.EncodeToString(w.token.CommandSHA256[:8]), "canceled")
+	}
 	return eff
 }
 
@@ -1029,48 +1081,135 @@ func (e *Engine) PopNextCommitRecord() (CommitRecord, bool) {
 	}
 	e.consumerInflightIdx = nextIdx
 	return CommitRecord{
-		Incarnation:   e.cfg.Incarnation,
-		Index:         entry.Index,
-		Term:          entry.Term,
-		Kind:          entry.Kind,
-		Payload:       append([]byte(nil), entry.Payload...),
-		PayloadSHA256: sha256.Sum256(entry.Payload),
+		Incarnation:     e.cfg.Incarnation,
+		Index:           entry.Index,
+		Term:            entry.Term,
+		Kind:            entry.Kind,
+		Payload:         append([]byte(nil), entry.Payload...),
+		PayloadSHA256:   sha256.Sum256(entry.Payload),
+		CommitWatermark: e.commitIndex,
 	}, true
 }
 
-// AckCommit records the consumer completion strictly verifying incarnation, contiguous index,
-// matching term, and exact payload digest. A consumer error halts consumer advancement fail-closed.
+// AckCommit records the legacy Phase 06 consumer completion without typed business outcomes.
 func (e *Engine) AckCommit(now uint64, incarnation, index, term uint64, digest [32]byte, consumeErr error) (Effects, error) {
+	return e.AckCommitWithResult(now, CommitAck{
+		Incarnation:    incarnation,
+		Index:          index,
+		Term:           term,
+		PayloadSHA256:  digest,
+		AppliedVersion: index,
+		Err:            consumeErr,
+	})
+}
+
+// AckCommitWithResult verifies full delivery identity and state-machine completion before advancing consumedIndex
+// and resolving matching Phase 07 apply waiters.
+func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error) {
 	var eff Effects
-	if incarnation != e.cfg.Incarnation {
+	if ack.Incarnation != e.cfg.Incarnation {
 		return eff, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "incarnation",
-			"stale consumer completion incarnation %d != active %d", incarnation, e.cfg.Incarnation)
+			"stale consumer completion incarnation %d != active %d", ack.Incarnation, e.cfg.Incarnation)
 	}
 	if e.consumerFailed {
 		return eff, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "consumer",
 			"consumer halted after prior failure")
 	}
-	if index == 0 || index != e.consumedIndex+1 || index != e.consumerInflightIdx || index > e.commitIndex {
+	if ack.Index == 0 || ack.Index != e.consumedIndex+1 || ack.Index != e.consumerInflightIdx || ack.Index > e.commitIndex {
 		return eff, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "consumer.index",
 			"invalid consumer ack index %d (expected inflight=%d consumed+1=%d commit=%d)",
-			index, e.consumerInflightIdx, e.consumedIndex+1, e.commitIndex)
+			ack.Index, e.consumerInflightIdx, e.consumedIndex+1, e.commitIndex)
 	}
-	entry, ok := e.store.EntryAt(index)
-	if !ok || entry.Term != term || sha256.Sum256(entry.Payload) != digest {
+	entry, ok := e.store.EntryAt(ack.Index)
+	if !ok || entry.Term != ack.Term || sha256.Sum256(entry.Payload) != ack.PayloadSHA256 {
 		return eff, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "consumer.identity",
 			"consumer ack metadata mismatches committed log record")
 	}
 
 	e.consumerInflightIdx = 0
-	if consumeErr != nil {
+	if ack.Err != nil {
 		e.consumerFailed = true
-		e.emitDiag(&eff, now, DiagStorageUnhealthy, term, index, "", "",
-			fmt.Sprintf("consumer failed without advancing: %v", consumeErr))
-		return eff, consumeErr
+		e.localReadReady = false
+		e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "",
+			fmt.Sprintf("consumer failed without advancing: %v", ack.Err))
+		if e.cfg.ResolveWaitersOnApply {
+			e.resolveAllWaitersUnknownLocked(model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "consumer",
+				"application worker failed before confirming entry", ack.Err), &eff)
+		}
+		return eff, ack.Err
+	}
+	if ack.AppliedVersion != ack.Index {
+		invErr := model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "consumer.boundary",
+			"consumer reported applied boundary %d != delivered index %d", ack.AppliedVersion, ack.Index)
+		e.consumerFailed = true
+		e.localReadReady = false
+		e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "", invErr.Error())
+		if e.cfg.ResolveWaitersOnApply {
+			e.resolveAllWaitersUnknownLocked(invErr, &eff)
+		}
+		return eff, invErr
+	}
+	if e.cfg.ResolveWaitersOnApply && ack.Outcome.HasResult {
+		if entry.Kind == wire.EntryKindNoop || !ack.Outcome.Code.IsValid() || ack.Outcome.OutcomeVersion != ack.Index {
+			invErr := model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "consumer.outcome",
+				"incoherent completion metadata for index %d kind=%s", ack.Index, entry.Kind.String())
+			e.consumerFailed = true
+			e.localReadReady = false
+			e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "", invErr.Error())
+			e.resolveAllWaitersUnknownLocked(invErr, &eff)
+			return eff, invErr
+		}
 	}
 
-	e.consumedIndex = index
-	e.emitDiag(&eff, now, DiagConsumerCompleted, term, index, "", hex.EncodeToString(digest[:8]), entry.Kind.String())
+	e.consumedIndex = ack.Index
+	if !e.localReadReady && e.recoveryTargetIndex > 0 && e.consumedIndex >= e.recoveryTargetIndex && e.healthy && !e.consumerFailed {
+		e.localReadReady = true
+	}
+	e.emitDiag(&eff, now, DiagConsumerCompleted, ack.Term, ack.Index, "", hex.EncodeToString(ack.PayloadSHA256[:8]), entry.Kind.String())
+
+	if e.cfg.ResolveWaitersOnApply && len(e.waiters) > 0 {
+		var ids []uint64
+		for id, w := range e.waiters {
+			if w.token.Index == ack.Index {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			w := e.waiters[id]
+			delete(e.waiters, id)
+			if w.token.Incarnation != ack.Incarnation ||
+				entry.Term != w.token.Term ||
+				entry.Kind != wire.EntryKindUserTxn ||
+				sha256.Sum256(entry.Payload) != w.token.CommandSHA256 ||
+				!ack.Outcome.HasResult {
+				eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
+					WaiterID: id,
+					Result: ProposalResult{
+						Token:    w.token,
+						Admitted: true,
+						Outcome:  ProposalUnknown,
+						Err: model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
+							"applied record identity mismatched waiter token"),
+					},
+				})
+				e.emitDiag(&eff, now, DiagWaiterUnknown, w.token.Term, w.token.Index, "", hex.EncodeToString(w.token.CommandSHA256[:8]), "identity_mismatch")
+				continue
+			}
+			eff.ResolvedWaiters = append(eff.ResolvedWaiters, WaiterResolution{
+				WaiterID: id,
+				Result: ProposalResult{
+					Token:       w.token,
+					Admitted:    true,
+					Outcome:     ProposalApplied,
+					AppliedTerm: ack.Term,
+					TxnOutcome:  ack.Outcome.Clone(),
+				},
+			})
+			e.emitDiag(&eff, now, DiagWaiterTerminal, ack.Term, ack.Index, "", hex.EncodeToString(w.token.CommandSHA256[:8]), string(ack.Outcome.Code))
+		}
+	}
+
 	if e.consumedIndex < e.commitIndex {
 		eff.WakeConsumer = true
 	}
@@ -1084,6 +1223,8 @@ func (e *Engine) Shutdown(now uint64) Effects {
 	e.timerGen++
 	e.electionGen++
 	e.leaderGen++
+	e.currentTermNoopIndex = 0
+	e.localReadReady = false
 	e.cancelLeaderAttemptsLocked()
 	e.resolveAllWaitersUnknownLocked(model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "shutdown",
 		"node shutting down before proposal commitment confirmed"), &eff)
@@ -1135,6 +1276,10 @@ func (e *Engine) Status(now uint64) EngineStatus {
 		CommitIndex:               e.commitIndex,
 		ConsumedIndex:             e.consumedIndex,
 		CurrentTermEntryCommitted: e.currentTermEntryCommitted,
+		CurrentTermNoopIndex:      e.currentTermNoopIndex,
+		RecoveryTargetIndex:       e.recoveryTargetIndex,
+		LocalReadReady:            e.localReadReady,
+		LeaderAdmissionReady:      e.leaderAdmissionReadyLocked(),
 		TimerGen:                  e.timerGen,
 		ElectionGen:               e.electionGen,
 		LeaderGen:                 e.leaderGen,

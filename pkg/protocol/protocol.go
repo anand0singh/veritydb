@@ -13,9 +13,9 @@ import (
 
 const (
 	// PhaseIdentifier records the current implemented milestone boundary.
-	PhaseIdentifier = "phase-06"
+	PhaseIdentifier = "phase-07"
 	// BuildVersion records the current VerityDB pre-release specification tag.
-	BuildVersion = "0.6.0-raft"
+	BuildVersion = "0.7.0-rsm"
 )
 
 // Uint64String serializes an unsigned 64-bit integer losslessly as a base-10 JSON string

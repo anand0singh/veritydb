@@ -228,7 +228,7 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 		t.Fatalf("capabilities missing local commands: %+v", caps.SupportedCommands)
 	}
 	joinedUnsup := strings.Join(caps.UnsupportedCapabilities, ",")
-	if !strings.Contains(joinedUnsup, "raft-consensus") || !strings.Contains(joinedUnsup, "durable-session-dedup") {
+	if !strings.Contains(joinedUnsup, "linearizable-read-barriers") || !strings.Contains(joinedUnsup, "durable-session-dedup") {
 		t.Fatalf("capabilities missing unsupported disclosures: %+v", caps.UnsupportedCapabilities)
 	}
 
@@ -250,9 +250,9 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 		}
 	}
 
-	// Phase 01 verityd and veritycluster still refuse daemon/cluster ops
+	// Deferred launcher operations on verityd start and veritycluster up still refuse with ERR_NOT_IMPLEMENTED
 	for _, bin := range []string{"verityd", "veritycluster"} {
-		sub := "serve"
+		sub := "start"
 		if bin == "veritycluster" {
 			sub = "up"
 		}

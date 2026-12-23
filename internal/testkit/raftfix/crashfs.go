@@ -18,14 +18,15 @@ import (
 // ControlRequest defines one JSON command written to verityraftfixd stdin.
 type ControlRequest struct {
 	ID        int    `json:"id"`
-	Op        string `json:"op"` // status, propose, transcript, digest, pause_consumer, resume_consumer, fail_consumer, arm_crash, shutdown
+	Op        string `json:"op"` // status, propose, transcript, digest, pause_consumer, resume_consumer, fail_consumer, arm_crash, arm_rsm_pause, release_rsm_pause, history_digest, diag_events, shutdown
 	Key       string `json:"key,omitempty"`
 	Val       string `json:"val,omitempty"`
 	Seq       uint64 `json:"seq,omitempty"`
 	Wait      bool   `json:"wait,omitempty"`
 	TimeoutMS int    `json:"timeout_ms,omitempty"`
 	Index     uint64 `json:"index,omitempty"`
-	Point     string `json:"point,omitempty"` // before_log_sync_partial, before_log_sync, after_log_sync, after_hs_sync
+	Version   uint64 `json:"version,omitempty"`
+	Point     string `json:"point,omitempty"` // before_log_sync_partial, before_log_sync, after_log_sync, after_hs_sync; or before_publish, after_publish_before_ack, before_response_write
 }
 
 // ControlResponse defines one JSON reply emitted on verityraftfixd stdout.

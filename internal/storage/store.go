@@ -721,11 +721,11 @@ func VerifyLocal(dir string, opts VerifyOptions) (VerificationReport, error) {
 
 	if rep.HasValidHeader {
 		if diagRoot, ferr := builder.Freeze(); ferr == nil {
-			if diagImg, derr := buildDiagnosticImageFromRoot(diagRoot, diagRoot.Version(), maxExport); derr == nil {
+			if diagImg, derr := mvcc.BuildDiagnosticImage(diagRoot, diagRoot.Version(), maxExport); derr == nil {
 				rep.PrefixDigest = diagImg.SHA256
 				rep.HasPrefixDigest = true
 			}
-			if histImg, herr := buildHistoryImageFromRoot(diagRoot, diagRoot.Version(), maxExport); herr == nil {
+			if histImg, herr := mvcc.BuildHistoryImage(diagRoot, diagRoot.Version(), maxExport); herr == nil {
 				rep.PrefixHistoryDigest = histImg.SHA256
 				rep.HasPrefixHistoryDigest = true
 			}
@@ -1052,17 +1052,19 @@ func (s *LocalStore) acquireView(exact bool, requestedVersion uint64) (*ReadView
 			"requested version %d precedes retention floor %d", targetVer, capturedRoot.RetentionFloor())
 	}
 
-	view := &ReadView{
-		root:                 capturedRoot,
-		version:              targetVer,
-		retentionFloor:       capturedRoot.RetentionFloor(),
-		maxKeyBytes:          s.header.MaxKeyBytes,
-		maxReadBatchKeys:     s.maxReadBatchKeys,
-		maxReadResponseBytes: s.maxReadResponseBytes,
-		maxExportBytes:       s.maxExportBytes,
-		hooks:                s.hooks,
-	}
+	view, err := newReadViewFromStore(
+		capturedRoot,
+		targetVer,
+		s.header.MaxKeyBytes,
+		s.maxReadBatchKeys,
+		s.maxReadResponseBytes,
+		s.maxExportBytes,
+		s.hooks,
+	)
 	s.stateMu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
 
 	if s.hooks != nil && s.hooks.OnAfterReadViewCapture != nil {
 		s.hooks.OnAfterReadViewCapture(targetVer)

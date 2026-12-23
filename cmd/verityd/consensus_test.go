@@ -51,10 +51,10 @@ func TestVeritydConsensusCLIInitVerifyAndRunFailure(t *testing.T) {
 		t.Fatalf("unexpected consensus verify output: %s", out.String())
 	}
 
-	// 6. serve / start / status remain explicitly refused with ERR_NOT_IMPLEMENTED.
+	// 6. start / status remain explicitly refused with ERR_NOT_IMPLEMENTED.
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{"serve", "--json"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "ERR_NOT_IMPLEMENTED") {
-		t.Fatalf("serve check failed: code=%d err=%s", code, errOut.String())
+	if code := run([]string{"start", "--json"}, &out, &errOut); code != 1 || !strings.Contains(errOut.String(), "ERR_NOT_IMPLEMENTED") {
+		t.Fatalf("start check failed: code=%d err=%s", code, errOut.String())
 	}
 }

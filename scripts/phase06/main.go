@@ -211,29 +211,37 @@ func runWithRunner(args []string, runner cmdRunner) int {
 		execCheck(runDir, runner, "go_build_darwin_amd64_pkg", []string{"P06-INT-12"}, darwin64Env, "go", "build", "./internal/fsutil", "./internal/raftstore", "./internal/raft"),
 	)
 
-	// 3. Production build-graph isolation check (P06-INT-11)
+	// 3. Production build-graph isolation check (P06-INT-11 + Phase 07 RSM boundary)
 	isoRec := execCheck(runDir, runner, "pkg_isolation_audit", []string{"P06-INT-11", "P06-INT-12"}, tmpEnv,
 		"go", "list", "-f", "{{.ImportPath}} {{.Deps}}",
-		"./cmd/verityd", "./internal/fsutil", "./internal/raftstore", "./internal/raft", "./internal/server", "./internal/transport", "./internal/transport/wire", "./internal/transport/httppeer")
+		"./cmd/verityd", "./internal/fsutil", "./internal/raftstore", "./internal/raft", "./internal/server", "./internal/statemachine", "./internal/transport", "./internal/transport/wire", "./internal/transport/httppeer")
 	if isoRec.Status == "PASS" {
 		raw, _ := os.ReadFile(isoRec.OutputPath)
-		forbidden := []string{
-			"veritydb/internal/storage",
-			"veritydb/internal/storage/journal",
-			"veritydb/internal/storage/mvcc",
-			"veritydb/internal/transaction",
-			"veritydb/internal/testkit",
-			"veritydb/internal/testkit/raftsim",
-			"veritydb/internal/testkit/raftfix",
-			"veritydb/internal/transport/sim",
-			"testing",
+		consensusOrTransport := map[string]bool{
+			"veritydb/internal/fsutil":             true,
+			"veritydb/internal/raftstore":          true,
+			"veritydb/internal/raft":               true,
+			"veritydb/internal/transport":          true,
+			"veritydb/internal/transport/wire":     true,
+			"veritydb/internal/transport/httppeer": true,
 		}
-		for _, tok := range strings.Fields(string(raw)) {
-			cleaned := strings.Trim(tok, "[]")
-			for _, f := range forbidden {
-				if cleaned == f {
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			rootPkg := fields[0]
+			for _, tok := range fields[1:] {
+				cleaned := strings.Trim(tok, "[]")
+				if cleaned == "veritydb/internal/storage" || cleaned == "veritydb/internal/storage/journal" ||
+					strings.HasPrefix(cleaned, "veritydb/internal/testkit") || cleaned == "veritydb/internal/transport/sim" || cleaned == "testing" {
 					isoRec.Status = "FAIL"
-					isoRec.Note = "forbidden build dependency detected: " + f
+					isoRec.Note = "forbidden build dependency detected: " + cleaned
+					break
+				}
+				if consensusOrTransport[rootPkg] && (cleaned == "veritydb/internal/storage/mvcc" || cleaned == "veritydb/internal/transaction" || cleaned == "veritydb/internal/statemachine") {
+					isoRec.Status = "FAIL"
+					isoRec.Note = "consensus/transport package imported RSM package: " + cleaned
 					break
 				}
 			}
@@ -261,7 +269,7 @@ func runWithRunner(args []string, runner cmdRunner) int {
 		execCheckExpected(runDir, runner, "smoke_verityd_config_check", []string{"P05-CFG-01"}, tmpEnv, 0, "valid_static_config", veritydBin, "config", "check", "--file", filepath.Join("configs", "cluster.local.example.json"), "--node", "node-1", "--json"),
 		execCheckExpected(runDir, runner, "smoke_verityd_consensus_init", []string{"P06-DUR-01", "P06-INT-08"}, tmpEnv, 0, `"status":"initialized"`, veritydBin, "consensus", "init", "--config", filepath.Join("configs", "cluster.local.example.json"), "--node", "node-1", "--data-dir", smokeNodeDir, "--json"),
 		execCheckExpected(runDir, runner, "smoke_verityd_consensus_verify", []string{"P06-DUR-12", "P06-INT-08"}, tmpEnv, 0, `"scan_status":"CLEAN_EOF"`, veritydBin, "consensus", "verify", "--config", filepath.Join("configs", "cluster.local.example.json"), "--node", "node-1", "--data-dir", smokeNodeDir, "--json"),
-		execCheckExpected(runDir, runner, "smoke_verityd_serve_refused", []string{"P06-INT-09"}, tmpEnv, 1, "ERR_NOT_IMPLEMENTED", veritydBin, "serve", "--json"),
+		execCheckExpected(runDir, runner, "smoke_verityd_start_refused", []string{"P06-INT-09"}, tmpEnv, 1, "ERR_NOT_IMPLEMENTED", veritydBin, "start", "--json"),
 		execCheckExpected(runDir, runner, "smoke_verityd_consensus_run_uninit_refused", []string{"P06-DUR-01", "P06-INT-08"}, tmpEnv, 1, "ERR_NOT_FOUND", veritydBin, "consensus", "run", "--config", filepath.Join("configs", "cluster.local.example.json"), "--node", "node-1", "--data-dir", uninitNodeDir, "--json"),
 	)
 

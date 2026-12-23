@@ -5,6 +5,7 @@ package raft
 
 import (
 	"veritydb/internal/config"
+	"veritydb/internal/model"
 	"veritydb/internal/raftstore"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
@@ -39,19 +40,21 @@ type ConsensusStore interface {
 
 // EngineConfig configures deterministic consensus behavior and resource caps.
 type EngineConfig struct {
-	Cluster            config.ClusterConfig
-	LocalNodeID        string
-	Incarnation        uint64
-	RandSeed           uint64 // Nonzero deterministic/entropy seed isolated to this Engine instance.
-	ElectionMinTicks   uint64 // Minimum randomized election timeout in engine clock units.
-	ElectionMaxTicks   uint64 // Exclusive maximum election timeout (> ElectionMinTicks).
-	HeartbeatTicks     uint64 // Periodic leader heartbeat interval in engine clock units.
-	RetryTicks         uint64 // Bounded transport backoff interval before retrying peer RPC.
-	MaxEntriesPerBatch int    // 0 -> cfg.Transport.MaxAppendEntries; 1 permitted for counterexample tests.
-	MaxPendingWaiters  int    // Default 128.
-	ConsumerAttached   bool
-	ConsumerMode       string // e.g. "transcript" or "ConsensusOnly"
-	AllowNoConsumer    bool   // If true, consensus commits without halting when no consumer is attached.
+	Cluster                  config.ClusterConfig
+	LocalNodeID              string
+	Incarnation              uint64
+	RandSeed                 uint64 // Nonzero deterministic/entropy seed isolated to this Engine instance.
+	ElectionMinTicks         uint64 // Minimum randomized election timeout in engine clock units.
+	ElectionMaxTicks         uint64 // Exclusive maximum election timeout (> ElectionMinTicks).
+	HeartbeatTicks           uint64 // Periodic leader heartbeat interval in engine clock units.
+	RetryTicks               uint64 // Bounded transport backoff interval before retrying peer RPC.
+	MaxEntriesPerBatch       int    // 0 -> cfg.Transport.MaxAppendEntries; 1 permitted for counterexample tests.
+	MaxPendingWaiters        int    // Default 128 (or 64 in Phase 07 RSM mode).
+	ConsumerAttached         bool
+	ConsumerMode             string // e.g. "transcript", "ConsensusOnly", or "replicated-rsm"
+	AllowNoConsumer          bool   // If true, consensus commits without halting when no consumer is attached.
+	ResolveWaitersOnApply    bool   // If true (Phase 07 RSM), resolve waiters in AckCommit after application completes.
+	RequireLeaderNoopApplied bool   // If true (Phase 07 RSM), require current-term no-op committed & applied before admitting proposals.
 }
 
 // AttemptKey uniquely identifies an active outbound peer RPC within one node incarnation.
@@ -95,16 +98,60 @@ type ProposalToken struct {
 type ProposalOutcomeKind string
 
 const (
-	ProposalCommitted ProposalOutcomeKind = "COMMITTED_LOG_ENTRY"
-	ProposalUnknown   ProposalOutcomeKind = "UNKNOWN_OUTCOME"
-	ProposalRejected  ProposalOutcomeKind = "REJECTED"
+	ProposalCommitted          ProposalOutcomeKind = "COMMITTED_LOG_ENTRY"
+	ProposalApplied            ProposalOutcomeKind = "APPLIED_TRANSACTION"
+	ProposalUnknown            ProposalOutcomeKind = "UNKNOWN_OUTCOME"
+	ProposalRejected           ProposalOutcomeKind = "REJECTED"
+	ProposalPreAdmissionDenied ProposalOutcomeKind = "NOT_ADMITTED"
 )
 
-// ProposalResult represents the terminal notification delivered to a diagnostic waiter.
+// AppliedFailureDetail records deterministic business rejection coordinates returned to owner waiters.
+type AppliedFailureDetail struct {
+	Section string
+	Index   int
+	Reason  string
+}
+
+// AppliedTxnOutcome carries deterministic execution metadata from the applied root back to owner waiters.
+type AppliedTxnOutcome struct {
+	HasResult        bool
+	Code             model.BusinessResultCode
+	OutcomeVersion   uint64
+	HasFailure       bool
+	Failure          *AppliedFailureDetail
+	EffectiveChanges int
+}
+
+// Clone returns an isolated deep copy of AppliedTxnOutcome.
+func (o AppliedTxnOutcome) Clone() AppliedTxnOutcome {
+	out := o
+	if o.Failure != nil {
+		cp := *o.Failure
+		out.Failure = &cp
+	}
+	return out
+}
+
+// CommitAck carries the consumer execution completion envelope verified by the owner before advancing consumedIndex.
+type CommitAck struct {
+	Incarnation    uint64
+	Generation     uint64
+	Index          uint64
+	Term           uint64
+	PayloadSHA256  [32]byte
+	AppliedVersion uint64
+	Outcome        AppliedTxnOutcome
+	Err            error
+}
+
+// ProposalResult represents the terminal or non-terminal notification delivered to a proposal waiter.
 type ProposalResult struct {
-	Token   ProposalToken
-	Outcome ProposalOutcomeKind
-	Err     error
+	Token       ProposalToken
+	Admitted    bool
+	Outcome     ProposalOutcomeKind
+	AppliedTerm uint64
+	TxnOutcome  AppliedTxnOutcome
+	Err         error
 }
 
 // WaiterResolution is emitted by Engine when a registered waiter resolves.
@@ -116,12 +163,13 @@ type WaiterResolution struct {
 // CommitRecord represents one contiguous committed log entry offered to the downstream consumer.
 // Payload is an owned deep copy (nil for EntryKindNoop).
 type CommitRecord struct {
-	Incarnation   uint64
-	Index         uint64
-	Term          uint64
-	Kind          wire.EntryKind
-	Payload       []byte
-	PayloadSHA256 [32]byte
+	Incarnation     uint64
+	Index           uint64
+	Term            uint64
+	Kind            wire.EntryKind
+	Payload         []byte
+	PayloadSHA256   [32]byte
+	CommitWatermark uint64
 }
 
 // PeerStatus summarizes read-only per-peer replication cursors owned by Engine.
@@ -154,6 +202,10 @@ const (
 	DiagConsumerCompleted DiagEventKind = "consumer_completed"
 	DiagStepDown          DiagEventKind = "step_down"
 	DiagStorageUnhealthy  DiagEventKind = "storage_unhealthy"
+	DiagProposalAdmitted  DiagEventKind = "proposal_admitted"
+	DiagApplyAuthorized   DiagEventKind = "apply_authorized"
+	DiagWaiterTerminal    DiagEventKind = "waiter_terminal_selected"
+	DiagWaiterUnknown     DiagEventKind = "waiter_unknown_selected"
 )
 
 // DiagEvent captures bounded structural metadata (never raw command secrets or balances).
@@ -201,6 +253,10 @@ type EngineStatus struct {
 	CommitIndex               uint64       `json:"commit_index"`
 	ConsumedIndex             uint64       `json:"consumed_index"`
 	CurrentTermEntryCommitted bool         `json:"current_term_entry_committed"`
+	CurrentTermNoopIndex      uint64       `json:"current_term_noop_index,omitempty"`
+	RecoveryTargetIndex       uint64       `json:"recovery_target_index,omitempty"`
+	LocalReadReady            bool         `json:"local_read_ready"`
+	LeaderAdmissionReady      bool         `json:"leader_admission_ready"`
 	TimerGen                  uint64       `json:"timer_gen"`
 	ElectionGen               uint64       `json:"election_gen"`
 	LeaderGen                 uint64       `json:"leader_gen"`

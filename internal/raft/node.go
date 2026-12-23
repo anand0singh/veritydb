@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -20,48 +21,76 @@ import (
 var errOutboundRPCSaturated = errors.New("outbound RPC worker semaphore saturated")
 
 const (
-	defaultControlQueueSize  = 256
-	defaultProposalQueueSize = 128
-	defaultMaxOutboundRPCs   = 32
-	defaultDiagRingCap       = 512
+	defaultControlQueueSize      = 256
+	defaultProposalQueueSize     = 128
+	defaultMaxOutboundRPCs       = 32
+	defaultDiagRingCap           = 512
+	defaultMaxProposalQueueBytes = 32 << 20
 )
 
 // NodeConfig configures a single-owner concurrent Raft Node runtime.
 type NodeConfig struct {
-	Cluster            config.ClusterConfig
-	LocalNodeID        string
-	Incarnation        uint64
-	Store              *raftstore.Store
-	Caller             transport.PeerCaller
-	Consumer           CommitConsumer
-	ConsumerMode       string
-	AllowNoConsumer    bool
-	RandSeed           uint64
-	ElectionMinMS      uint64
-	ElectionMaxMS      uint64
-	HeartbeatMS        uint64
-	RetryMS            uint64
-	RPCTimeout         time.Duration
-	MaxEntriesPerBatch int
-	MaxOutboundRPCs    int
-	ControlQueueSize   int
-	ProposalQueueSize  int
-	EventSink          func(DiagEvent)
+	Cluster                  config.ClusterConfig
+	LocalNodeID              string
+	Incarnation              uint64
+	Store                    *raftstore.Store
+	Caller                   transport.PeerCaller
+	Consumer                 CommitConsumer
+	ConsumerMode             string
+	AllowNoConsumer          bool
+	ResolveWaitersOnApply    bool
+	RequireLeaderNoopApplied bool
+	RandSeed                 uint64
+	ElectionMinMS            uint64
+	ElectionMaxMS            uint64
+	HeartbeatMS              uint64
+	RetryMS                  uint64
+	RPCTimeout               time.Duration
+	MaxEntriesPerBatch       int
+	MaxPendingWaiters        int
+	MaxProposalQueueBytes    int
+	MaxOutboundRPCs          int
+	ControlQueueSize         int
+	ProposalQueueSize        int
+	EventSink                func(DiagEvent)
 }
 
 type controlMsg func(o *ownerRuntime)
 
+type admissionPhase uint8
+
+const (
+	admQueued admissionPhase = iota
+	admRejectedBeforeAdmission
+	admAdmissionStarted
+	admAdmitted
+	admUnknownOnAppendErr
+)
+
 type proposalReq struct {
-	cmdBytes  []byte
-	wait      bool
-	cancelled *atomic.Bool
-	reply     chan proposalAdmission
+	cmdBytes    []byte
+	bytesLen    int
+	wait        bool
+	mu          sync.Mutex
+	phase       admissionPhase
+	reply       chan proposalAdmission
+	releaseFn   func()
+	callerOnce  sync.Once
+	handlerOnce sync.Once
+	refs        atomic.Int32
+}
+
+func (p *proposalReq) releaseRef() {
+	if p.refs.Add(-1) == 0 && p.releaseFn != nil {
+		p.releaseFn()
+	}
 }
 
 type proposalAdmission struct {
-	tok    ProposalToken
-	waitCh <-chan ProposalResult
-	err    error
+	admitted bool
+	tok      ProposalToken
+	waitCh   <-chan ProposalResult
+	err      error
 }
 
 type ownerRuntime struct {
@@ -91,7 +120,7 @@ type Node struct {
 	startAt time.Time
 
 	controlCh  chan controlMsg
-	proposalCh chan proposalReq
+	proposalCh chan *proposalReq
 	wakeCons   chan struct{}
 
 	stopOnce sync.Once
@@ -105,6 +134,11 @@ type Node struct {
 	evMu   sync.Mutex
 	evRing []DiagEvent
 	evSink func(DiagEvent)
+
+	ingMu       sync.Mutex
+	ingActive   int
+	ingBytes    int
+	maxIngBytes int
 }
 
 // NewNode creates and starts the single-owner Raft Node runtime and decoupled consumer loop.
@@ -170,19 +204,34 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		maxRPCs = defaultMaxOutboundRPCs
 	}
 
+	maxPendingWaiters := cfg.MaxPendingWaiters
+	if maxPendingWaiters <= 0 {
+		maxPendingWaiters = 128
+		if cfg.ResolveWaitersOnApply {
+			maxPendingWaiters = 64
+		}
+	}
+	maxIngBytes := cfg.MaxProposalQueueBytes
+	if maxIngBytes <= 0 {
+		maxIngBytes = defaultMaxProposalQueueBytes
+	}
+
 	engCfg := EngineConfig{
-		Cluster:            cfg.Cluster,
-		LocalNodeID:        cfg.LocalNodeID,
-		Incarnation:        cfg.Incarnation,
-		RandSeed:           seed,
-		ElectionMinTicks:   elMin,
-		ElectionMaxTicks:   elMax,
-		HeartbeatTicks:     hb,
-		RetryTicks:         retry,
-		MaxEntriesPerBatch: cfg.MaxEntriesPerBatch,
-		ConsumerAttached:   cfg.Consumer != nil,
-		ConsumerMode:       cfg.ConsumerMode,
-		AllowNoConsumer:    cfg.AllowNoConsumer,
+		Cluster:                  cfg.Cluster,
+		LocalNodeID:              cfg.LocalNodeID,
+		Incarnation:              cfg.Incarnation,
+		RandSeed:                 seed,
+		ElectionMinTicks:         elMin,
+		ElectionMaxTicks:         elMax,
+		HeartbeatTicks:           hb,
+		RetryTicks:               retry,
+		MaxEntriesPerBatch:       cfg.MaxEntriesPerBatch,
+		MaxPendingWaiters:        maxPendingWaiters,
+		ConsumerAttached:         cfg.Consumer != nil,
+		ConsumerMode:             cfg.ConsumerMode,
+		AllowNoConsumer:          cfg.AllowNoConsumer,
+		ResolveWaitersOnApply:    cfg.ResolveWaitersOnApply,
+		RequireLeaderNoopApplied: cfg.RequireLeaderNoopApplied,
 	}
 	startAt := time.Now()
 	eng, initEff, err := NewEngine(1, engCfg, cfg.Store)
@@ -193,18 +242,19 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:        cfg,
-		store:      cfg.Store,
-		caller:     cfg.Caller,
-		ident:      cfg.Caller.Identity(),
-		startAt:    startAt,
-		controlCh:  make(chan controlMsg, ctrlCap),
-		proposalCh: make(chan proposalReq, propCap),
-		wakeCons:   make(chan struct{}, 1),
-		stopCtx:    stopCtx,
-		stopFunc:   stopCancel,
-		doneCh:     make(chan struct{}),
-		evSink:     cfg.EventSink,
+		cfg:         cfg,
+		store:       cfg.Store,
+		caller:      cfg.Caller,
+		ident:       cfg.Caller.Identity(),
+		startAt:     startAt,
+		controlCh:   make(chan controlMsg, ctrlCap),
+		proposalCh:  make(chan *proposalReq, propCap),
+		wakeCons:    make(chan struct{}, 1),
+		stopCtx:     stopCtx,
+		stopFunc:    stopCancel,
+		doneCh:      make(chan struct{}),
+		evSink:      cfg.EventSink,
+		maxIngBytes: maxIngBytes,
 	}
 
 	owner := &ownerRuntime{
@@ -285,7 +335,15 @@ func (n *Node) runOwner(o *ownerRuntime) {
 		o.retryDue = 0
 		eff := o.eng.Shutdown(n.nowMS())
 		o.processEffects(eff)
-		n.wg.Done()
+		for {
+			select {
+			case p := <-n.proposalCh:
+				p.handlerOnce.Do(func() { p.releaseRef() })
+			default:
+				n.wg.Done()
+				return
+			}
+		}
 	}()
 
 	for {
@@ -320,25 +378,51 @@ func (n *Node) runOwner(o *ownerRuntime) {
 	}
 }
 
-func (o *ownerRuntime) handleProposal(p proposalReq) {
-	if p.cancelled != nil && p.cancelled.Load() {
-		p.reply <- proposalAdmission{err: context.Canceled}
+func (o *ownerRuntime) handleProposal(p *proposalReq) {
+	defer p.handlerOnce.Do(func() { p.releaseRef() })
+
+	p.mu.Lock()
+	if p.phase != admQueued {
+		p.mu.Unlock()
+		p.reply <- proposalAdmission{
+			admitted: false,
+			err:      model.NewError(model.ErrCanceled, model.CategoryCanceled, "proposal", "canceled prior to owner admission"),
+		}
 		return
 	}
+	p.phase = admAdmissionStarted
+	p.mu.Unlock()
+
 	now := o.node.nowMS()
-	tok, wid, eff, err := o.eng.Propose(now, p.cmdBytes, p.wait)
+	tok, wid, appendAttempted, eff, err := o.eng.ProposeTracked(now, p.cmdBytes, p.wait)
 	if err != nil {
 		o.processEffects(eff)
-		p.reply <- proposalAdmission{err: err}
+		p.mu.Lock()
+		if !appendAttempted {
+			p.phase = admRejectedBeforeAdmission
+			p.mu.Unlock()
+			p.reply <- proposalAdmission{admitted: false, err: err}
+			return
+		}
+		p.phase = admUnknownOnAppendErr
+		p.mu.Unlock()
+		p.reply <- proposalAdmission{
+			admitted: true,
+			err:      model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal", "uncertain append failure during admission", err),
+		}
 		return
 	}
+
 	var ch chan ProposalResult
 	if p.wait && wid != 0 {
 		ch = make(chan ProposalResult, 1)
 		o.waiters[wid] = ch
 	}
+	p.mu.Lock()
+	p.phase = admAdmitted
+	p.mu.Unlock()
 	o.processEffects(eff)
-	p.reply <- proposalAdmission{tok: tok, waitCh: ch}
+	p.reply <- proposalAdmission{admitted: true, tok: tok, waitCh: ch}
 }
 
 func (o *ownerRuntime) processEffects(eff Effects) {
@@ -484,6 +568,7 @@ func (n *Node) submitControl(fn controlMsg) bool {
 
 func (n *Node) runConsumer(cons CommitConsumer) {
 	defer n.wg.Done()
+	rc, hasResultCons := cons.(ResultCommitConsumer)
 	for {
 		rec, ok := n.popNextCommitRecord()
 		if !ok {
@@ -494,9 +579,22 @@ func (n *Node) runConsumer(cons CommitConsumer) {
 				continue
 			}
 		}
-		cerr := cons.ConsumeCommitted(rec)
-		ackErr := n.ackCommit(rec.Incarnation, rec.Index, rec.Term, rec.PayloadSHA256, cerr)
-		if cerr != nil || ackErr != nil {
+		var ack CommitAck
+		if hasResultCons {
+			ack = rc.ConsumeCommittedResult(rec, rec.CommitWatermark)
+		} else {
+			cerr := cons.ConsumeCommitted(rec)
+			ack = CommitAck{
+				Incarnation:    rec.Incarnation,
+				Index:          rec.Index,
+				Term:           rec.Term,
+				PayloadSHA256:  rec.PayloadSHA256,
+				AppliedVersion: rec.Index,
+				Err:            cerr,
+			}
+		}
+		ackErr := n.ackCommitAck(ack)
+		if ack.Err != nil || ackErr != nil {
 			// Halt consumer worker cleanly per invariant without stopping Raft heartbeats/elections.
 			return
 		}
@@ -511,6 +609,12 @@ func (n *Node) popNextCommitRecord() (CommitRecord, bool) {
 	ch := make(chan res, 1)
 	if !n.submitControl(func(o *ownerRuntime) {
 		r, ok := o.eng.PopNextCommitRecord()
+		if ok && o.eng.cfg.ResolveWaitersOnApply {
+			var eff Effects
+			o.eng.emitDiag(&eff, o.node.nowMS(), DiagApplyAuthorized, r.Term, r.Index, "",
+				hex.EncodeToString(r.PayloadSHA256[:8]), r.Kind.String())
+			o.processEffects(eff)
+		}
 		ch <- res{rec: r, ok: ok}
 	}) {
 		return CommitRecord{}, false
@@ -523,10 +627,10 @@ func (n *Node) popNextCommitRecord() (CommitRecord, bool) {
 	}
 }
 
-func (n *Node) ackCommit(incarnation, index, term uint64, digest [32]byte, consumeErr error) error {
+func (n *Node) ackCommitAck(ack CommitAck) error {
 	ch := make(chan error, 1)
 	if !n.submitControl(func(o *ownerRuntime) {
-		eff, err := o.eng.AckCommit(o.node.nowMS(), incarnation, index, term, digest, consumeErr)
+		eff, err := o.eng.AckCommitWithResult(o.node.nowMS(), ack)
 		o.processEffects(eff)
 		ch <- err
 	}) {
@@ -625,39 +729,116 @@ func (n *Node) HandlePeerRequest(ctx context.Context, req transport.InboundReque
 	}
 }
 
-// Propose submits canonical user transaction bytes onto a running Node (primarily for internal tests/fixtures).
+func (n *Node) reserveIngress(nbytes int) error {
+	n.ingMu.Lock()
+	defer n.ingMu.Unlock()
+	if n.ingBytes > n.maxIngBytes || nbytes > n.maxIngBytes-n.ingBytes {
+		return model.FormatCodedError(model.ErrOverload, model.CategoryBackpressure, "ingress.bytes",
+			"proposal ingress buffer budget %d bytes reached (active=%d request=%d)", n.maxIngBytes, n.ingBytes, nbytes)
+	}
+	n.ingActive++
+	n.ingBytes += nbytes
+	return nil
+}
+
+func (n *Node) releaseIngress(nbytes int) {
+	n.ingMu.Lock()
+	defer n.ingMu.Unlock()
+	if n.ingActive > 0 {
+		n.ingActive--
+	}
+	n.ingBytes -= nbytes
+	if n.ingBytes < 0 {
+		n.ingBytes = 0
+	}
+}
+
+// IngressUsage returns current live active proposal reservations and retained ingress bytes.
+func (n *Node) IngressUsage() (active int, bytesUsed int) {
+	n.ingMu.Lock()
+	defer n.ingMu.Unlock()
+	return n.ingActive, n.ingBytes
+}
+
+// Propose submits canonical user transaction bytes onto a running Node with exact admission vs ambiguity arbitration.
 func (n *Node) Propose(ctx context.Context, cmdBytes []byte, wait bool) (ProposalResult, error) {
 	if n.stopCtx.Err() != nil {
-		return ProposalResult{}, model.NewError(model.ErrNotLeader, model.CategoryLeadership, "node", "node is shutting down")
+		err := model.NewError(model.ErrNotLeader, model.CategoryLeadership, "node", "node is shutting down before admission")
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
 	}
+	maxCmd := n.cfg.Cluster.Limits.MaxCommandBytes
+	if maxCmd > 0 && len(cmdBytes) > maxCmd {
+		err := model.FormatCodedError(model.ErrLimitExceeded, model.CategoryValidation, "command",
+			"command length %d exceeds limit %d", len(cmdBytes), maxCmd)
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
+	}
+	reqBytes := len(cmdBytes)
+	if err := n.reserveIngress(reqBytes); err != nil {
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
+	}
+
 	owned := bytes.Clone(cmdBytes)
-	cancelled := &atomic.Bool{}
-	req := proposalReq{
-		cmdBytes:  owned,
-		wait:      wait,
-		cancelled: cancelled,
-		reply:     make(chan proposalAdmission, 1),
+	req := &proposalReq{
+		cmdBytes: owned,
+		bytesLen: reqBytes,
+		wait:     wait,
+		phase:    admQueued,
+		reply:    make(chan proposalAdmission, 1),
 	}
+	req.refs.Store(2)
+	req.releaseFn = func() { n.releaseIngress(reqBytes) }
+	releaseCaller := func() {
+		req.callerOnce.Do(func() { req.releaseRef() })
+	}
+	defer releaseCaller()
+
 	select {
 	case n.proposalCh <- req:
 	case <-n.stopCtx.Done():
-		return ProposalResult{}, model.NewError(model.ErrNotLeader, model.CategoryLeadership, "node", "node is shutting down")
+		err := model.NewError(model.ErrNotLeader, model.CategoryLeadership, "node", "node is shutting down before queue dispatch")
+		req.handlerOnce.Do(func() { req.releaseRef() })
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
 	case <-ctx.Done():
-		return ProposalResult{}, ctx.Err()
+		err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "proposal", "canceled before queue dispatch", ctx.Err())
+		req.handlerOnce.Do(func() { req.releaseRef() })
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
 	default:
-		return ProposalResult{}, model.NewError(model.ErrOverload, model.CategoryBackpressure, "proposals",
+		err := model.NewError(model.ErrOverload, model.CategoryBackpressure, "proposals",
 			"proposal admission queue saturated")
+		req.handlerOnce.Do(func() { req.releaseRef() })
+		return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
 	}
 
 	var adm proposalAdmission
 	select {
 	case adm = <-req.reply:
 	case <-n.stopCtx.Done():
-		cancelled.Store(true)
-		return ProposalResult{}, model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
+		req.mu.Lock()
+		if req.phase == admQueued {
+			req.phase = admRejectedBeforeAdmission
+			req.mu.Unlock()
+			err := model.NewError(model.ErrNotLeader, model.CategoryLeadership, "node", "node shut down before admission")
+			return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
+		}
+		req.mu.Unlock()
+		err := model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
 			"node shut down during proposal admission")
+		return ProposalResult{Admitted: true, Outcome: ProposalUnknown, Err: err}, err
 	case <-ctx.Done():
-		cancelled.Store(true)
+		req.mu.Lock()
+		switch req.phase {
+		case admQueued:
+			req.phase = admRejectedBeforeAdmission
+			req.mu.Unlock()
+			err := model.WrapError(model.ErrCanceled, model.CategoryCanceled, "proposal",
+				"canceled prior to owner admission dispatch", ctx.Err())
+			return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: err}, err
+		case admRejectedBeforeAdmission:
+			req.mu.Unlock()
+			admLate := <-req.reply
+			return ProposalResult{Admitted: false, Outcome: ProposalPreAdmissionDenied, Err: admLate.err}, admLate.err
+		}
+		req.mu.Unlock()
 		_ = n.submitControl(func(o *ownerRuntime) {
 			select {
 			case admLate := <-req.reply:
@@ -672,22 +853,42 @@ func (n *Node) Propose(ctx context.Context, cmdBytes []byte, wait bool) (Proposa
 			default:
 			}
 		})
-		return ProposalResult{}, ctx.Err()
+		err := model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
+			"deadline or cancellation raced after admission started", ctx.Err())
+		return ProposalResult{Admitted: true, Outcome: ProposalUnknown, Err: err}, err
 	}
+
 	if adm.err != nil {
-		return ProposalResult{}, adm.err
+		outcome := ProposalPreAdmissionDenied
+		if adm.admitted {
+			outcome = ProposalUnknown
+		}
+		return ProposalResult{Token: adm.tok, Admitted: adm.admitted, Outcome: outcome, Err: adm.err}, adm.err
 	}
 	if !wait || adm.waitCh == nil {
-		return ProposalResult{Token: adm.tok}, nil
+		return ProposalResult{Token: adm.tok, Admitted: true}, nil
 	}
 
 	select {
 	case res := <-adm.waitCh:
+		res.Admitted = true
 		return res, res.Err
 	case <-n.stopCtx.Done():
-		return ProposalResult{Token: adm.tok, Outcome: ProposalUnknown, Err: model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal", "node shutting down")}, nil
+		select {
+		case res := <-adm.waitCh:
+			res.Admitted = true
+			return res, res.Err
+		default:
+		}
+		err := model.NewError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal", "node shutting down")
+		return ProposalResult{Token: adm.tok, Admitted: true, Outcome: ProposalUnknown, Err: err}, err
 	case <-ctx.Done():
-		// Notify owner to unregister waiter safely without deleting durable log entry.
+		select {
+		case res := <-adm.waitCh:
+			res.Admitted = true
+			return res, res.Err
+		default:
+		}
 		_ = n.submitControl(func(o *ownerRuntime) {
 			for wid, wch := range o.waiters {
 				if wch == adm.waitCh {
@@ -696,7 +897,9 @@ func (n *Node) Propose(ctx context.Context, cmdBytes []byte, wait bool) (Proposa
 				}
 			}
 		})
-		return ProposalResult{Token: adm.tok, Outcome: ProposalUnknown, Err: ctx.Err()}, ctx.Err()
+		err := model.WrapError(model.ErrUnknownOutcome, model.CategoryAmbiguous, "proposal",
+			"deadline expired or caller disconnected after log admission", ctx.Err())
+		return ProposalResult{Token: adm.tok, Admitted: true, Outcome: ProposalUnknown, Err: err}, err
 	}
 }
 

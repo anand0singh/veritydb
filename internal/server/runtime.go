@@ -23,12 +23,20 @@ import (
 // RuntimeOptions configures optional handler/dialer hooks or pre-bound test listeners.
 // Production verityd leaves PeerHandler, PeerListener, ClientListener, and DialContext nil.
 type RuntimeOptions struct {
-	PeerHandler    transport.PeerHandler
-	PeerListener   net.Listener
-	ClientListener net.Listener
-	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger         *slog.Logger
-	StatusHook     func(ClientStatus) ClientStatus
+	PeerHandler          transport.PeerHandler
+	PeerListener         net.Listener
+	ClientListener       net.Listener
+	DialContext          func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger               *slog.Logger
+	StatusHook           func(ClientStatus) ClientStatus
+	ModeLabel            string
+	ClientMaxInFlight    int
+	ClientMaxConnections int
+	ClientWriteTimeout   time.Duration
+	TxnHandler           http.HandlerFunc
+	ReadHandler          http.HandlerFunc
+	ClientMaxReadConc    int
+	ClientMaxReadBudget  int64
 }
 
 type connLimitListener struct {
@@ -81,14 +89,16 @@ func (c *trackedClientConn) Close() error {
 // TransportRuntime supervises the bounded dual-listener Phase 05 node lifecycle:
 // peer HTTP/1.1 adapter + isolated public client API server.
 type TransportRuntime struct {
-	identity   *transport.ClusterIdentity
-	alloc      *transport.AttemptAllocator
-	peerClient *httppeer.Client
-	peerServer *httppeer.Server
-	clientHdlr *ClientHandler
-	clientSrv  *http.Server
-	logger     *slog.Logger
-	statusHook func(ClientStatus) ClientStatus
+	identity       *transport.ClusterIdentity
+	alloc          *transport.AttemptAllocator
+	peerClient     *httppeer.Client
+	peerServer     *httppeer.Server
+	clientHdlr     *ClientHandler
+	clientSrv      *http.Server
+	logger         *slog.Logger
+	statusHook     func(ClientStatus) ClientStatus
+	clientMaxConns int
+	modeLabel      string
 
 	mu             sync.Mutex
 	clientLn       net.Listener
@@ -134,25 +144,46 @@ func NewTransportRuntime(cfg config.ClusterConfig, localNodeID string, opts Runt
 		return nil, err
 	}
 
-	rt := &TransportRuntime{
-		identity:   id,
-		alloc:      alloc,
-		peerClient: peerClient,
-		peerServer: peerServer,
-		logger:     opts.Logger,
-		statusHook: opts.StatusHook,
-		serveErrCh: make(chan error, 4),
-		closedCh:   make(chan struct{}),
+	trCfg := id.TransportConfig()
+	clientMaxConns := trCfg.MaxClientConnections
+	if opts.ClientMaxConnections > 0 {
+		clientMaxConns = opts.ClientMaxConnections
+	}
+	modeLabel := opts.ModeLabel
+	if modeLabel == "" {
+		modeLabel = "transport-only"
 	}
 
-	trCfg := id.TransportConfig()
-	rt.clientHdlr = NewClientHandler(id, alloc, rt.statusSnapshot)
+	rt := &TransportRuntime{
+		identity:       id,
+		alloc:          alloc,
+		peerClient:     peerClient,
+		peerServer:     peerServer,
+		logger:         opts.Logger,
+		statusHook:     opts.StatusHook,
+		clientMaxConns: clientMaxConns,
+		modeLabel:      modeLabel,
+		serveErrCh:     make(chan error, 4),
+		closedCh:       make(chan struct{}),
+	}
+
+	rt.clientHdlr = NewClientHandlerWithOptions(id, alloc, rt.statusSnapshot, ClientHandlerOptions{
+		MaxInFlight:        opts.ClientMaxInFlight,
+		MaxReadConcurrency: opts.ClientMaxReadConc,
+		MaxReadBudgetBytes: opts.ClientMaxReadBudget,
+		TxnHandler:         opts.TxnHandler,
+		ReadHandler:        opts.ReadHandler,
+	})
+	clientWriteTimeout := trCfg.AttemptTimeout() + 2*time.Second
+	if opts.ClientWriteTimeout > 0 {
+		clientWriteTimeout = opts.ClientWriteTimeout
+	}
 	rt.clientSrv = &http.Server{
 		Addr:              id.LocalMember().ClientAddr,
 		Handler:           rt.clientHdlr,
 		ReadHeaderTimeout: trCfg.HeaderReadTimeout(),
 		ReadTimeout:       trCfg.AttemptTimeout() + 2*time.Second,
-		WriteTimeout:      trCfg.AttemptTimeout() + 2*time.Second,
+		WriteTimeout:      clientWriteTimeout,
 		IdleTimeout:       trCfg.IdleConnTimeout(),
 		MaxHeaderBytes:    trCfg.MaxHTTPHeaderBytes,
 	}
@@ -161,7 +192,7 @@ func NewTransportRuntime(cfg config.ClusterConfig, localNodeID string, opts Runt
 		peerServer.BindListener(opts.PeerListener)
 	}
 	if opts.ClientListener != nil {
-		rt.clientLn = newConnLimitListener(opts.ClientListener, trCfg.MaxClientConnections)
+		rt.clientLn = newConnLimitListener(opts.ClientListener, clientMaxConns)
 	}
 	return rt, nil
 }
@@ -200,7 +231,7 @@ func (r *TransportRuntime) Start() error {
 			return model.WrapError(model.ErrIO, model.CategoryAvailability, "client_addr",
 				"failed binding client listener (rolled back peer listener)", err)
 		}
-		r.clientLn = newConnLimitListener(rawClientLn, r.identity.TransportConfig().MaxClientConnections)
+		r.clientLn = newConnLimitListener(rawClientLn, r.clientMaxConns)
 	}
 
 	r.started = true
@@ -260,7 +291,7 @@ func (r *TransportRuntime) Start() error {
 			"peer_addr", r.identity.LocalMember().PeerAddr,
 			"client_addr", r.identity.LocalMember().ClientAddr,
 			"token_prefix", r.alloc.TokenPrefixHex(),
-			"mode", "transport-only",
+			"mode", r.modeLabel,
 		)
 	}
 	return nil

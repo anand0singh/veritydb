@@ -1,6 +1,5 @@
 // Package server owns the public client HTTP adapter and the dual-listener
-// transport runtime lifecycle coordinator for VerityDB.
-// It explicitly keeps Phase 05 in "transport-only" mode and never touches Phase 04 LocalStore.
+// transport, consensus-only, and replicated state-machine lifecycle coordinators.
 package server
 
 import (
@@ -9,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +20,11 @@ import (
 	"veritydb/pkg/protocol"
 )
 
-// ClientStatus exposes truthful local transport readiness without fabricating Raft state.
+const (
+	defaultReadConcurrency  = 32
+	defaultReadMemoryBudget = 64 << 20
+)
+
 // ConsensusPeerStatus summarizes one remote peer's replication status cleanly without losing uint64 precision.
 type ConsensusPeerStatus struct {
 	NodeID          string                `json:"node_id"`
@@ -31,7 +35,7 @@ type ConsensusPeerStatus struct {
 	ConsecutiveErrs protocol.Uint64String `json:"consecutive_errs,omitempty"`
 }
 
-// ConsensusStatus exposes truthful consensus-only Raft progress without enabling KV/MVCC execution or strong reads.
+// ConsensusStatus exposes truthful Raft and state-machine progress without fabricating global quorum guarantees.
 type ConsensusStatus struct {
 	Incarnation               protocol.Uint64String `json:"incarnation"`
 	Healthy                   bool                  `json:"healthy"`
@@ -50,7 +54,14 @@ type ConsensusStatus struct {
 	LastLogTerm               protocol.Uint64String `json:"last_log_term"`
 	CommitIndex               protocol.Uint64String `json:"commit_index"`
 	ConsumedIndex             protocol.Uint64String `json:"consumed_index"`
+	PublishedAppliedIndex     protocol.Uint64String `json:"published_applied_index,omitempty"`
+	AppliedTerm               protocol.Uint64String `json:"applied_term,omitempty"`
+	CurrentTermNoopIndex      protocol.Uint64String `json:"current_term_noop_index,omitempty"`
+	RecoveryTargetIndex       protocol.Uint64String `json:"recovery_target_index,omitempty"`
 	CurrentTermEntryCommitted bool                  `json:"current_term_entry_committed"`
+	LocalReadReady            bool                  `json:"local_read_ready"`
+	LeaderAdmissionReady      bool                  `json:"leader_admission_ready"`
+	Recovering                bool                  `json:"recovering"`
 	ConsumerMode              string                `json:"consumer_mode"`
 	ConsumerFailed            bool                  `json:"consumer_failed,omitempty"`
 	LeaderGen                 protocol.Uint64String `json:"leader_gen,omitempty"`
@@ -59,6 +70,7 @@ type ConsensusStatus struct {
 	Peers                     []ConsensusPeerStatus `json:"peers,omitempty"`
 }
 
+// ClientStatus exposes truthful node capability and local readiness without exposing user payloads or filesystem paths.
 type ClientStatus struct {
 	ProtocolVersion         string                        `json:"protocol_version"`
 	WireVersion             uint16                        `json:"wire_version"`
@@ -70,6 +82,9 @@ type ClientStatus struct {
 	Mode                    string                        `json:"mode"`
 	Live                    bool                          `json:"live"`
 	TransportReady          bool                          `json:"transport_ready"`
+	LocalReadReady          bool                          `json:"local_read_ready"`
+	Recovering              bool                          `json:"recovering"`
+	LeaderAdmissionReady    bool                          `json:"leader_admission_ready"`
 	ClusterWriteReady       bool                          `json:"cluster_write_ready"`
 	StrongReadReady         bool                          `json:"strong_read_ready"`
 	Peers                   []string                      `json:"peers"`
@@ -87,25 +102,63 @@ type clientReadRequest struct {
 	KeysB64 []string `json:"keys_b64"`
 }
 
-// ClientHandler serves client health, status, and explicitly unsupported transaction/read endpoints.
+// ClientHandlerOptions configures bounded HTTP admission caps and Phase 07 RSM route callbacks.
+type ClientHandlerOptions struct {
+	MaxInFlight        int
+	MaxReadConcurrency int
+	MaxReadBudgetBytes int64
+	TxnHandler         http.HandlerFunc
+	ReadHandler        http.HandlerFunc
+}
+
+// ClientHandler serves client health, status, and mode-appropriate transaction/read endpoints.
 type ClientHandler struct {
 	identity *transport.ClusterIdentity
 	alloc    *transport.AttemptAllocator
 	statusFn func() ClientStatus
+	txnFn    http.HandlerFunc
+	readFn   http.HandlerFunc
 
 	mu          sync.Mutex
 	inFlight    int
 	maxInFlight int
 	rejected    atomic.Uint64
+
+	readMu        sync.Mutex
+	readInFlight  int
+	maxReadConc   int
+	readBytesUsed int64
+	maxReadBudget int64
 }
 
-// NewClientHandler constructs the isolated client HTTP handler.
+// NewClientHandler constructs the isolated client HTTP handler with default Phase 05 transport-only limits.
 func NewClientHandler(identity *transport.ClusterIdentity, alloc *transport.AttemptAllocator, statusFn func() ClientStatus) *ClientHandler {
+	return NewClientHandlerWithOptions(identity, alloc, statusFn, ClientHandlerOptions{})
+}
+
+// NewClientHandlerWithOptions constructs ClientHandler with configurable handler admission and RSM callbacks.
+func NewClientHandlerWithOptions(identity *transport.ClusterIdentity, alloc *transport.AttemptAllocator, statusFn func() ClientStatus, opts ClientHandlerOptions) *ClientHandler {
+	maxInFlight := identity.TransportConfig().MaxAdmittedClientReq
+	if opts.MaxInFlight > 0 {
+		maxInFlight = opts.MaxInFlight
+	}
+	maxReadConc := opts.MaxReadConcurrency
+	if maxReadConc <= 0 {
+		maxReadConc = defaultReadConcurrency
+	}
+	maxReadBudget := opts.MaxReadBudgetBytes
+	if maxReadBudget <= 0 {
+		maxReadBudget = defaultReadMemoryBudget
+	}
 	return &ClientHandler{
-		identity:    identity,
-		alloc:       alloc,
-		statusFn:    statusFn,
-		maxInFlight: identity.TransportConfig().MaxAdmittedClientReq,
+		identity:      identity,
+		alloc:         alloc,
+		statusFn:      statusFn,
+		txnFn:         opts.TxnHandler,
+		readFn:        opts.ReadHandler,
+		maxInFlight:   maxInFlight,
+		maxReadConc:   maxReadConc,
+		maxReadBudget: maxReadBudget,
 	}
 }
 
@@ -127,17 +180,74 @@ func (h *ClientHandler) release() {
 	}
 }
 
+func (h *ClientHandler) tryAcquireReadSlot() bool {
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	if h.readInFlight >= h.maxReadConc {
+		return false
+	}
+	h.readInFlight++
+	return true
+}
+
+func (h *ClientHandler) releaseReadSlot() {
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	if h.readInFlight > 0 {
+		h.readInFlight--
+	}
+}
+
+func (h *ClientHandler) reserveReadBytes(n int64) bool {
+	if n < 0 {
+		return false
+	}
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	if h.readBytesUsed > h.maxReadBudget || n > h.maxReadBudget-h.readBytesUsed {
+		return false
+	}
+	h.readBytesUsed += n
+	return true
+}
+
+func (h *ClientHandler) releaseReadBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	h.readMu.Lock()
+	defer h.readMu.Unlock()
+	h.readBytesUsed -= n
+	if h.readBytesUsed < 0 {
+		h.readBytesUsed = 0
+	}
+}
+
 func writeJSON(w http.ResponseWriter, statusCode int, body any) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		raw = []byte(`{"error":"marshal_failure"}`)
+		statusCode = http.StatusInternalServerError
+	}
+	raw = append(raw, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(raw)
 }
 
 func writeJSONReject(w http.ResponseWriter, statusCode int, body any) {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		raw = []byte(`{"error":"marshal_failure"}`)
+		statusCode = http.StatusInternalServerError
+	}
+	raw = append(raw, '\n')
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(statusCode)
-	_ = json.NewEncoder(w).Encode(body)
+	_, _ = w.Write(raw)
 }
 
 func isStrictClientURI(r *http.Request) bool {
@@ -172,8 +282,6 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.release()
 
-	st := h.statusFn()
-
 	switch r.URL.Path {
 	case "/health/live":
 		if r.Method != http.MethodGet {
@@ -182,6 +290,8 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		st := h.statusFn()
+		mode := effectiveMode(st.Mode)
 		code := http.StatusOK
 		state := "live"
 		if !st.Live {
@@ -190,7 +300,7 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, code, map[string]any{
 			"status":  state,
-			"mode":    "transport-only",
+			"mode":    mode,
 			"node_id": st.NodeID,
 			"live":    st.Live,
 		})
@@ -202,6 +312,8 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		st := h.statusFn()
+		mode := effectiveMode(st.Mode)
 		code := http.StatusOK
 		state := "ready"
 		if !st.TransportReady {
@@ -210,7 +322,7 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, code, map[string]any{
 			"status":          state,
-			"mode":            "transport-only",
+			"mode":            mode,
 			"node_id":         st.NodeID,
 			"transport_ready": st.TransportReady,
 		})
@@ -222,15 +334,61 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		st := h.statusFn()
+		mode := effectiveMode(st.Mode)
+		if mode != "replicated-rsm" {
+			reason := "CONSENSUS_NOT_IMPLEMENTED"
+			if mode == "consensus-only" {
+				reason = "STATE_MACHINE_NOT_IMPLEMENTED"
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":              "unavailable",
+				"mode":                mode,
+				"code":                model.ErrNotImplemented,
+				"reason":              reason,
+				"node_id":             st.NodeID,
+				"transport_ready":     st.TransportReady,
+				"cluster_write_ready": false,
+				"strong_read_ready":   false,
+			})
+			return
+		}
+		healthy := st.Live && st.TransportReady && st.Consensus != nil && st.Consensus.Healthy && !st.Consensus.ConsumerFailed
+		if healthy && st.LocalReadReady {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":                 "ready",
+				"mode":                   mode,
+				"node_id":                st.NodeID,
+				"transport_ready":        st.TransportReady,
+				"local_serving_eligible": true,
+				"local_read_ready":       true,
+				"leader_admission_ready": st.LeaderAdmissionReady,
+				"quorum_proof":           false,
+				"cluster_write_ready":    false,
+				"strong_read_ready":      false,
+			})
+			return
+		}
+		reason := "RECOVERING_COMMIT_KNOWLEDGE"
+		code := model.ErrVersionUnavailable
+		statusLabel := "recovering"
+		if !healthy {
+			reason = "STATE_MACHINE_UNHEALTHY"
+			code = model.ErrPoisoned
+			statusLabel = "unavailable"
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status":              "unavailable",
-			"mode":                "transport-only",
-			"code":                model.ErrNotImplemented,
-			"reason":              "CONSENSUS_NOT_IMPLEMENTED",
-			"node_id":             st.NodeID,
-			"transport_ready":     st.TransportReady,
-			"cluster_write_ready": false,
-			"strong_read_ready":   false,
+			"status":                 statusLabel,
+			"mode":                   mode,
+			"code":                   code,
+			"reason":                 reason,
+			"node_id":                st.NodeID,
+			"transport_ready":        st.TransportReady,
+			"local_serving_eligible": false,
+			"local_read_ready":       st.LocalReadReady,
+			"leader_admission_ready": false,
+			"cluster_write_ready":    false,
+			"strong_read_ready":      false,
 		})
 
 	case "/v1/status":
@@ -240,6 +398,7 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		st := h.statusFn()
 		code := http.StatusOK
 		if !st.Live {
 			code = http.StatusServiceUnavailable
@@ -253,6 +412,10 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			))
 			return
 		}
+		if h.txnFn != nil {
+			h.txnFn(w, r)
+			return
+		}
 		h.handleUnsupportedTxn(w, r)
 
 	case "/v1/read":
@@ -260,6 +423,10 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONReject(w, http.StatusMethodNotAllowed, protocol.ErrorEnvelopeFrom(
 				model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "method", "POST required"),
 			))
+			return
+		}
+		if h.readFn != nil {
+			h.readFn(w, r)
 			return
 		}
 		h.handleUnsupportedRead(w, r)
@@ -271,6 +438,13 @@ func (h *ClientHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "route", "route %q not found on client listener", r.URL.Path),
 		))
 	}
+}
+
+func effectiveMode(m string) string {
+	if m == "" {
+		return "transport-only"
+	}
+	return m
 }
 
 func isJSONContentType(r *http.Request) bool {
@@ -354,10 +528,9 @@ func (h *ClientHandler) handleUnsupportedTxn(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, protocol.ErrorEnvelopeFrom(err))
 		return
 	}
-	// Structural VDBC check passed cleanly, and Phase 05 explicitly rejects distributed writes cleanly.
 	writeJSON(w, http.StatusNotImplemented, protocol.ErrorEnvelopeFrom(
 		model.FormatCodedError(model.ErrNotImplemented, model.CategoryUnsupported, "mode",
-			"distributed transactions are not implemented in %s transport-only mode (consensus and RSM begin in Phases 06-07)",
+			"distributed transactions are not active in %s non-RSM mode (enable replicated-rsm mode via verityd serve)",
 			protocol.PhaseIdentifier),
 	))
 }
@@ -397,10 +570,9 @@ func (h *ClientHandler) handleUnsupportedRead(w http.ResponseWriter, r *http.Req
 	}
 	writeJSON(w, http.StatusNotImplemented, protocol.ErrorEnvelopeFrom(
 		model.FormatCodedError(model.ErrNotImplemented, model.CategoryUnsupported, "mode",
-			"linearizable distributed reads are not implemented in %s transport-only mode (read barriers begin in Phase 09)",
+			"linearizable distributed reads are not implemented in %s non-RSM mode (linearizable reads begin in Phase 09)",
 			protocol.PhaseIdentifier),
 	))
 }
 
-// Verify wire route reference doesn't drift.
 var _ = wire.RoutePeerRPC

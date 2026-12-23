@@ -1,7 +1,8 @@
 // Command verityd is the VerityDB node daemon entry point.
-// In Phase 05, transport-only mode (verityd transport --config PATH --node ID) and
-// Phase 01 version, capability disclosure, and static config check are supported;
-// full database serving (serve/start/status) remains refused with ERR_NOT_IMPLEMENTED.
+// Supports Phase 07 replicated state machine serving (`verityd serve` over an initialized Raft directory),
+// Phase 06 consensus-only inspection/execution (`verityd consensus init|verify|run`),
+// Phase 05 transport-only execution (`verityd transport`), and Phase 01 version/capabilities/config checks.
+// Phase 12 launcher helpers (`start`, `status`) remain refused with ERR_NOT_IMPLEMENTED.
 package main
 
 import (
@@ -39,10 +40,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runTransport(args[1:], stdout, stderr)
 	case "consensus":
 		return runConsensus(args[1:], stdout, stderr)
-	case "serve", "start", "status":
+	case "serve":
+		return runServe(args[1:], stdout, stderr)
+	case "start", "status":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityd %q is not implemented in %s (storage and state-machine serving are deferred to Phases 07-12)", args[0], protocol.PhaseIdentifier))
+			"verityd %q is not implemented in %s (cluster launcher ops are deferred to Phase 12; use verityd serve)", args[0], protocol.PhaseIdentifier))
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -51,7 +54,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `verityd (VerityDB Phase 06 Consensus-Only Foundation)
+	fmt.Fprintln(w, `verityd (VerityDB Phase 07 Replicated Transactional State Machine)
 
 Supported commands:
   version [--json]                                       Show build and phase identifier
@@ -61,9 +64,10 @@ Supported commands:
   consensus init --config <path> --node <id> [--json]    Explicitly initialize empty consensus directory under exclusive lock
   consensus verify --config <path> --node <id> [--json]  Read-only integrity check of initialized consensus directory
   consensus run --config <path> --node <id> [--json]     Start consensus-only Raft peer & status runtime (no KV writes/reads)
+  serve --config <path> --node <id> [--json]             Start full replicated transactional Raft + MVCC state machine runtime
 
-Unsupported full-node commands (exits 1 with ERR_NOT_IMPLEMENTED):
-  serve, start, status`)
+Unsupported launcher commands (exits 1 with ERR_NOT_IMPLEMENTED):
+  start, status`)
 }
 
 func hasJSONFlag(args []string) bool {
@@ -121,12 +125,13 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"consensus init",
 			"consensus verify",
 			"consensus run (consensus-only)",
+			"serve (replicated-rsm)",
 		},
 		UnsupportedCapabilities: []string{
-			"replicated-state-machine (Phase 07)",
 			"durable-session-dedup (Phase 08)",
 			"linearizable-read-barriers (Phase 09)",
-			"snapshot-compaction (Phase 10-11)",
+			"snapshot-installation (Phase 10)",
+			"log-compaction (Phase 11)",
 			"cluster-launcher (Phase 12)",
 		},
 	}

@@ -10,40 +10,14 @@ import (
 	"os"
 	"strconv"
 
-	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/storage"
 	"veritydb/internal/storage/journal"
+	"veritydb/internal/txncodec"
 	"veritydb/pkg/protocol"
 )
 
 const maxTxnJSONFileBytes = int64(model.HardMaxCommandBytes)*2 + 65536
-
-type rawTxnJSON struct {
-	ClientID   *string                `json:"client_id"`
-	Sequence   *protocol.Uint64String `json:"sequence"`
-	Assertions []rawAssertionJSON     `json:"assertions"`
-	Mutations  []rawMutationJSON      `json:"mutations"`
-}
-
-type rawAssertionJSON struct {
-	Kind            *string                `json:"kind"`
-	Key             *string                `json:"key"`
-	KeyB64          *string                `json:"key_b64"`
-	Value           *string                `json:"value"`
-	ValueB64        *string                `json:"value_b64"`
-	ExpectedVersion *protocol.Uint64String `json:"expected_version"`
-	IntValue        *protocol.Int64String  `json:"int_value"`
-}
-
-type rawMutationJSON struct {
-	Kind     *string               `json:"kind"`
-	Key      *string               `json:"key"`
-	KeyB64   *string               `json:"key_b64"`
-	Value    *string               `json:"value"`
-	ValueB64 *string               `json:"value_b64"`
-	Delta    *protocol.Int64String `json:"delta"`
-}
 
 func runLocalTxn(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("local txn", flag.ContinueOnError)
@@ -227,58 +201,6 @@ func parseStrictTxnJSONFile(filePath string) (model.UserCommand, error) {
 }
 
 func parseStrictTxnJSON(data []byte) (model.UserCommand, error) {
-	var raw rawTxnJSON
-	if err := config.DecodeStrictJSONObject(data, &raw, model.ErrInvalidCommand, model.CategoryValidation); err != nil {
-		return model.UserCommand{}, err
-	}
-
-	if raw.ClientID == nil {
-		return model.UserCommand{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "client_id", "client_id is required")
-	}
-	cid, err := model.ParseClientID(*raw.ClientID)
-	if err != nil {
-		return model.UserCommand{}, model.WrapError(model.ErrInvalidCommand, model.CategoryValidation, "client_id", "invalid client_id", err)
-	}
-	if raw.Sequence == nil {
-		return model.UserCommand{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "sequence", "sequence is required")
-	}
-	seq := model.Sequence(*raw.Sequence)
-	if err := seq.Validate(); err != nil {
-		return model.UserCommand{}, err
-	}
-	if len(raw.Assertions) > model.HardMaxAssertions {
-		return model.UserCommand{}, model.FormatCodedError(model.ErrLimitExceeded, model.CategoryValidation, "assertions",
-			"assertion count %d exceeds hard limit %d", len(raw.Assertions), model.HardMaxAssertions)
-	}
-	if len(raw.Mutations) > model.HardMaxMutations {
-		return model.UserCommand{}, model.FormatCodedError(model.ErrLimitExceeded, model.CategoryValidation, "mutations",
-			"mutation count %d exceeds hard limit %d", len(raw.Mutations), model.HardMaxMutations)
-	}
-
-	asserts := make([]model.Assertion, len(raw.Assertions))
-	for i, a := range raw.Assertions {
-		parsedA, aerr := parseRawAssertionJSON(i, a)
-		if aerr != nil {
-			return model.UserCommand{}, aerr
-		}
-		asserts[i] = parsedA
-	}
-
-	muts := make([]model.Mutation, len(raw.Mutations))
-	for i, m := range raw.Mutations {
-		parsedM, merr := parseRawMutationJSON(i, m)
-		if merr != nil {
-			return model.UserCommand{}, merr
-		}
-		muts[i] = parsedM
-	}
-
-	cmd := model.UserCommand{
-		ClientID:   cid,
-		Sequence:   seq,
-		Assertions: asserts,
-		Mutations:  muts,
-	}
 	hardLimits := model.Limits{
 		MaxKeyBytes:      model.HardMaxKeyBytes,
 		MaxValueBytes:    model.HardMaxValueBytes,
@@ -288,118 +210,5 @@ func parseStrictTxnJSON(data []byte) (model.UserCommand, error) {
 		MaxReadBatchKeys: model.HardMaxReadBatchKeys,
 		MaxScanKeys:      model.HardMaxScanKeys,
 	}
-	return model.ValidateUserCommand(cmd, hardLimits)
-}
-
-func decodeExclusiveKeyJSON(prefix string, keyText, keyB64 *string) ([]byte, error) {
-	if (keyText == nil && keyB64 == nil) || (keyText != nil && keyB64 != nil) {
-		return nil, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, prefix+".key",
-			"specify exactly one of \"key\" or \"key_b64\"")
-	}
-	if keyText != nil {
-		return parseKeyText(*keyText)
-	}
-	return parseKeyBase64(*keyB64)
-}
-
-func decodeExclusiveValueJSON(prefix string, valText, valB64 *string) ([]byte, error) {
-	if (valText == nil && valB64 == nil) || (valText != nil && valB64 != nil) {
-		return nil, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, prefix+".value",
-			"specify exactly one of \"value\" or \"value_b64\"")
-	}
-	if valText != nil {
-		if len(*valText) > model.HardMaxValueBytes {
-			return nil, model.FormatCodedError(model.ErrLimitExceeded, model.CategoryValidation, prefix+".value",
-				"value length %d exceeds hard limit %d", len(*valText), model.HardMaxValueBytes)
-		}
-		return []byte(*valText), nil
-	}
-	return decodeCanonicalBase64(prefix+".value_b64", *valB64, model.HardMaxValueBytes, "value")
-}
-
-func parseRawAssertionJSON(idx int, a rawAssertionJSON) (model.Assertion, error) {
-	field := fmt.Sprintf("assertions[%d]", idx)
-	if a.Kind == nil {
-		return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field+".kind", "assertion kind is required")
-	}
-	key, err := decodeExclusiveKeyJSON(field, a.Key, a.KeyB64)
-	if err != nil {
-		return model.Assertion{}, err
-	}
-
-	switch *a.Kind {
-	case "EXISTS":
-		if a.Value != nil || a.ValueB64 != nil || a.ExpectedVersion != nil || a.IntValue != nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "EXISTS prohibits value, expected_version, and int_value")
-		}
-		return model.NewAssertExists(key), nil
-	case "ABSENT":
-		if a.Value != nil || a.ValueB64 != nil || a.ExpectedVersion != nil || a.IntValue != nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "ABSENT prohibits value, expected_version, and int_value")
-		}
-		return model.NewAssertAbsent(key), nil
-	case "VALUE_EQUAL":
-		if a.ExpectedVersion != nil || a.IntValue != nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "VALUE_EQUAL prohibits expected_version and int_value")
-		}
-		val, err := decodeExclusiveValueJSON(field, a.Value, a.ValueB64)
-		if err != nil {
-			return model.Assertion{}, err
-		}
-		return model.NewAssertValueEquals(key, val), nil
-	case "MUTATION_VERSION_EQUAL":
-		if a.Value != nil || a.ValueB64 != nil || a.IntValue != nil || a.ExpectedVersion == nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "MUTATION_VERSION_EQUAL requires expected_version and prohibits other operands")
-		}
-		return model.NewAssertVersionEquals(key, model.Version(*a.ExpectedVersion)), nil
-	case "INTEGER_AT_LEAST":
-		if a.Value != nil || a.ValueB64 != nil || a.ExpectedVersion != nil || a.IntValue == nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "INTEGER_AT_LEAST requires int_value and prohibits other operands")
-		}
-		return model.NewAssertIntAtLeast(key, int64(*a.IntValue)), nil
-	case "INTEGER_EQUAL":
-		if a.Value != nil || a.ValueB64 != nil || a.ExpectedVersion != nil || a.IntValue == nil {
-			return model.Assertion{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "INTEGER_EQUAL requires int_value and prohibits other operands")
-		}
-		return model.NewAssertIntEquals(key, int64(*a.IntValue)), nil
-	default:
-		return model.Assertion{}, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, field+".kind",
-			"unknown assertion kind %q", *a.Kind)
-	}
-}
-
-func parseRawMutationJSON(idx int, m rawMutationJSON) (model.Mutation, error) {
-	field := fmt.Sprintf("mutations[%d]", idx)
-	if m.Kind == nil {
-		return model.Mutation{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field+".kind", "mutation kind is required")
-	}
-	key, err := decodeExclusiveKeyJSON(field, m.Key, m.KeyB64)
-	if err != nil {
-		return model.Mutation{}, err
-	}
-
-	switch *m.Kind {
-	case "PUT":
-		if m.Delta != nil {
-			return model.Mutation{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "PUT prohibits delta")
-		}
-		val, err := decodeExclusiveValueJSON(field, m.Value, m.ValueB64)
-		if err != nil {
-			return model.Mutation{}, err
-		}
-		return model.NewPutMutation(key, val), nil
-	case "DELETE":
-		if m.Value != nil || m.ValueB64 != nil || m.Delta != nil {
-			return model.Mutation{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "DELETE prohibits value and delta")
-		}
-		return model.NewDeleteMutation(key), nil
-	case "ADD_INT64":
-		if m.Value != nil || m.ValueB64 != nil || m.Delta == nil {
-			return model.Mutation{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, field, "ADD_INT64 requires delta and prohibits value")
-		}
-		return model.NewAddInt64Mutation(key, int64(*m.Delta)), nil
-	default:
-		return model.Mutation{}, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, field+".kind",
-			"unknown mutation kind %q", *m.Kind)
-	}
+	return txncodec.ParseStrictTxnJSON(data, hardLimits)
 }

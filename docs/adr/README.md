@@ -43,3 +43,8 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-037](ADR-037.md) | Timer Generations, Prioritized Fair Queues, and Per-Peer Replication Serialization | Accepted | Phase 06 |
 | [ADR-038](ADR-038.md) | Current-Term Quorum Commitment, Leadership No-op, and Volatile Commit Reconstruction | Accepted | Phase 06 |
 | [ADR-039](ADR-039.md) | Ordered Commit-Only Consumer Seam and Isolated Consensus Fixture Binary (`verityraftfixd`) | Accepted | Phase 06 |
+| [ADR-040](ADR-040.md) | Pure MVCC View Factoring and Memory-Only Replicated State Machine (`internal/statemachine`) | Accepted | Phase 07 |
+| [ADR-041](ADR-041.md) | Owner-Controlled Apply Waiters, Pre-Admission Cancel Arbitration, and 32 MiB Ingress Budget | Accepted | Phase 07 |
+| [ADR-042](ADR-042.md) | Pinned Recovery Read Target (`LocalReadReady`) and Applied Leadership No-op Readiness (`LeaderAdmissionReady`) | Accepted | Phase 07 |
+| [ADR-043](ADR-043.md) | Strict Client Envelope Codec (`internal/txncodec`), Explicit `LOCAL`/`HISTORICAL` Read Subset, and Phase 07 HTTP Boundaries | Accepted | Phase 07 |
+| [ADR-044](ADR-044.md) | One-Attempt Client Helper (`internal/rsmclient`, `verityctl client`) and Isolated `-rsm` Crash/Pause Fixture | Accepted | Phase 07 |

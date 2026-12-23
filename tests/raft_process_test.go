@@ -41,7 +41,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func getPhase06Binaries(t *testing.T) (veritydPath, fixdPath string) {
+func getPhase06Binaries(t testing.TB) (veritydPath, fixdPath string) {
 	t.Helper()
 	p06BinOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "veritydb-p06-bins-*")
@@ -1061,11 +1061,12 @@ func TestP06INT09ConsumerOrderFailuresAndRestartFencing(t *testing.T) {
 	}
 }
 
-// P06-INT-11 — Build-graph isolation and runtime boundaries for Phase 06 packages
+// P06-INT-11 — Build-graph isolation and runtime boundaries for Phase 06 packages (updated cleanly for Phase 07 RSM reuse)
 func TestP06INT11BuildGraphIsolationAndRuntimeSecurity(t *testing.T) {
-	pkgs := []string{
+	allProd := []string{
 		"veritydb/cmd/verityd",
 		"veritydb/internal/server",
+		"veritydb/internal/statemachine",
 		"veritydb/internal/raft",
 		"veritydb/internal/raftstore",
 		"veritydb/internal/fsutil",
@@ -1073,24 +1074,32 @@ func TestP06INT11BuildGraphIsolationAndRuntimeSecurity(t *testing.T) {
 		"veritydb/internal/transport/wire",
 		"veritydb/internal/transport/httppeer",
 	}
-	forbidden := []string{
-		"veritydb/internal/storage",
-		"veritydb/internal/transaction",
-		"veritydb/internal/testkit",
-		"veritydb/internal/transport/sim",
+	consensusOrTransport := map[string]bool{
+		"veritydb/internal/raft":               true,
+		"veritydb/internal/raftstore":          true,
+		"veritydb/internal/fsutil":             true,
+		"veritydb/internal/transport":          true,
+		"veritydb/internal/transport/wire":     true,
+		"veritydb/internal/transport/httppeer": true,
 	}
-	for _, pkg := range pkgs {
+	for _, pkg := range allProd {
 		out, err := exec.Command("go", "list", "-deps", pkg).CombinedOutput()
 		if err != nil {
 			t.Fatalf("go list -deps %s: %v (%s)", pkg, err, string(out))
 		}
-		lines := strings.Split(string(out), "\n")
-		for _, dep := range lines {
+		for _, dep := range strings.Split(string(out), "\n") {
 			d := strings.TrimSpace(dep)
-			for _, bad := range forbidden {
-				if strings.HasPrefix(d, bad) {
-					t.Fatalf("isolation breach: production package %s depends on forbidden %s", pkg, d)
-				}
+			if d == "veritydb/internal/storage" ||
+				d == "veritydb/internal/storage/journal" ||
+				strings.HasPrefix(d, "veritydb/internal/testkit") ||
+				d == "veritydb/internal/transport/sim" ||
+				d == "testing" {
+				t.Fatalf("isolation breach: production package %s depends on forbidden %s", pkg, d)
+			}
+			if consensusOrTransport[pkg] && (d == "veritydb/internal/storage/mvcc" ||
+				d == "veritydb/internal/transaction" ||
+				d == "veritydb/internal/statemachine") {
+				t.Fatalf("isolation breach: consensus/transport package %s depends on state-machine %s", pkg, d)
 			}
 		}
 	}

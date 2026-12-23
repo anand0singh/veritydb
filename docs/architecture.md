@@ -141,3 +141,14 @@ sequenceDiagram
 - **`internal/raft`**: Imports `internal/config`, `internal/model`, `internal/transport`, `internal/transport/wire`, stdlib. Defines `ConsensusStore`, `Engine` (single-owner synchronous state machine returning explicit effects after durability), `Node` (single owner goroutine + prioritized control/proposal queues + bounded RPC workers), `ProposalWaiter`, and ordered `CommitConsumer` (`TranscriptConsumer` for tests).
 - **`internal/server` & `cmd/verityd`**: Extends runtime to host optional `ConsensusRuntime` (`verityd consensus init|verify|run`, `mode: "consensus-only"`, truthful `/v1/status` with lossless `Uint64String`, `/health/ready` `503 STATE_MACHINE_NOT_IMPLEMENTED`, `/v1/transactions` & `/v1/read` `501 ERR_NOT_IMPLEMENTED`) while keeping `verityd transport` and unsupported `serve`/`start`/`status` intact.
 - **`internal/testkit/raftfix` & `verityraftfixd`**: Strictly test-only fixture supervisor exposing JSON-over-stdin diagnostic proposals, ordered transcript inspection, and deterministic crash checkpoints (`os.Exit`) over the real production `raft.Node` + `raftstore.Store` + `server` runtime. Never imported by `cmd/verityd`.
+
+---
+
+## Phase 07 Architecture Additions (`phase-07` / `0.7.0-rsm`)
+
+- **`internal/storage/mvcc` (`view.go`, `export.go`) & `internal/statemachine`**: Pure `ReadView`, `VersionedRead`, `BatchRead`, `VDB-DIAG-01`, `VDB-HISTORY-01` encoders, pure `Transition`, single-writer `Machine`, atomic `PublishedState`, bounded diagnostic transcript, and fatal error latch. Zero `LocalStore`, `local.wal`, `fsutil`, `raft`, or `raftstore` imports.
+- **`internal/txncodec`**: Canonical strict JSON transaction parser and serializer shared across `cmd/verityctl local txn`, `internal/rsmclient`, and `internal/server`.
+- **`internal/raft`**: Owner-controlled apply waiters (`ResolveWaitersOnApply`), `RequireLeaderNoopApplied` (`LeaderAdmissionReady`), pinned startup `RecoveryTargetIndex` (`LocalReadReady`), mutex-serialized `Node.Propose` cancel arbitration (`NOT_ADMITTED` vs `UNKNOWN`), `64` pending waiters, and `32 MiB` ingress queue cap.
+- **`internal/server` & `cmd/verityd serve`**: Connects `ConsensusRuntime` (`EnableStateMachine: true`, `mode: "replicated-rsm"`) cleanly to `POST /v1/transactions`, `POST /v1/read` (`LOCAL` / `HISTORICAL`), `GET /health/ready`, and coherent `GET /v1/status` (`cluster_write_ready: false`, `strong_read_ready: false`).
+- **`internal/rsmclient` & `cmd/verityctl client`**: Bounded single-attempt HTTP client helper (redirects/proxies disabled, zero POST retry) and CLI (`status|txn|transfer|read`).
+- **`internal/testkit/rsmoracle`, `raftsim` RSM mode & `verityraftfixd -rsm`**: Independent `math/big` + plain-map oracle and cross-layer checker, RSM fault simulation, and isolated real-process pause/crash controls (`before_publish`, `after_publish_before_ack`, `before_response_write`).

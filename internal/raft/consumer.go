@@ -15,6 +15,13 @@ type CommitConsumer interface {
 	ConsumeCommitted(rec CommitRecord) error
 }
 
+// ResultCommitConsumer extends CommitConsumer for Phase 07+ state machines returning
+// deterministic publication metadata cleanly back to the owner.
+type ResultCommitConsumer interface {
+	CommitConsumer
+	ConsumeCommittedResult(rec CommitRecord, commitWatermark uint64) CommitAck
+}
+
 // TranscriptEntry stores immutable metadata and optional full entry payload bytes recorded
 // by TranscriptConsumer at an observed sequential committed boundary.
 type TranscriptEntry struct {

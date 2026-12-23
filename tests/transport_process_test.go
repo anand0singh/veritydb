@@ -759,7 +759,9 @@ func TestP05INT07TruthfulClientAPIAndBuildGraphIsolation(t *testing.T) {
 		t.Fatalf("normal verityd RequestVote expected ErrRemoteUnsupported, got %v", err)
 	}
 
-	// Hard build-graph isolation check: production transport/server/verityd MUST NOT import storage, transaction, testkit, or sim!
+	// Hard build-graph isolation check:
+	// - production transport, server, and verityd MUST NEVER import LocalStore (exact internal/storage), journal, testkit, or sim;
+	// - transport packages MUST NEVER import statemachine, transaction, or mvcc.
 	cmd := exec.Command("go", "list", "-f", "{{.ImportPath}} {{.Deps}}",
 		"veritydb/cmd/verityd", "veritydb/internal/server", "veritydb/internal/transport",
 		"veritydb/internal/transport/wire", "veritydb/internal/transport/httppeer")
@@ -767,16 +769,21 @@ func TestP05INT07TruthfulClientAPIAndBuildGraphIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("go list Deps failed: %v\n%s", err, string(out))
 	}
-	forbidden := []string{
-		"veritydb/internal/storage",
-		"veritydb/internal/transaction",
-		"veritydb/internal/testkit",
-		"veritydb/internal/transport/sim",
-	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		for _, f := range forbidden {
-			if strings.Contains(line, f) {
-				t.Fatalf("build-graph isolation violation: forbidden dependency %q found in %s", f, line)
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		rootPkg := fields[0]
+		isTransport := strings.HasPrefix(rootPkg, "veritydb/internal/transport")
+		for _, tok := range fields[1:] {
+			dep := strings.Trim(tok, "[]")
+			if dep == "veritydb/internal/storage" || dep == "veritydb/internal/storage/journal" ||
+				strings.HasPrefix(dep, "veritydb/internal/testkit") || dep == "veritydb/internal/transport/sim" {
+				t.Fatalf("build-graph isolation violation: forbidden dependency %q found in %s", dep, rootPkg)
+			}
+			if isTransport && (dep == "veritydb/internal/transaction" || dep == "veritydb/internal/storage/mvcc" || dep == "veritydb/internal/statemachine") {
+				t.Fatalf("transport isolation violation: %s imports %s", rootPkg, dep)
 			}
 		}
 	}

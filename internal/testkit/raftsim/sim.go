@@ -16,7 +16,9 @@ import (
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/statemachine"
 	"veritydb/internal/testkit"
+	"veritydb/internal/testkit/rsmoracle"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 )
@@ -59,6 +61,9 @@ type SimConfig struct {
 	RetryTicks         uint64
 	MaxEntriesPerBatch int
 	AllowNoConsumer    bool
+	EnableRSM          bool
+	RSMLimits          model.Limits
+	RSMSampleKeys      [][]byte
 }
 
 // LinkFaultPolicy models directional asynchronous network delays, drops, duplicates, and partitions.
@@ -103,6 +108,9 @@ type simNode struct {
 	identity    *transport.ClusterIdentity
 	attempts    *transport.AttemptAllocator
 	consumer    *raft.TranscriptConsumer
+	rsm         *statemachine.Machine
+	rsmPaused   bool
+	pendingAck  *stagedRSMApply
 	incarnation uint64
 	crashed     bool
 	maxBatch    int
@@ -126,6 +134,12 @@ type RaftClusterSim struct {
 	links     map[string]map[string]LinkFaultPolicy
 	queue     []*InFlightMsg
 	trace     []TraceEvent
+
+	rsmChecker     *rsmoracle.ClusterChecker
+	rsmEvents      []rsmoracle.RSMTraceEvent
+	rsmWaiters     map[simWaiterKey]*SimWaiter
+	rsmLastInvSeq  uint64
+	rsmLastDeliver uint64
 }
 
 // NewRaftClusterSim initializes a fresh 3-node cluster with explicitly initialized directories.
@@ -158,6 +172,9 @@ func NewRaftClusterSim(cfg config.ClusterConfig, simCfg SimConfig) (*RaftCluster
 		nodeOrder: order,
 		nodes:     nodes,
 		links:     links,
+	}
+	if simCfg.EnableRSM {
+		sim.initRSMSim(order, cfg.Limits)
 	}
 
 	initEffs := make(map[string]raft.Effects, 3)
@@ -204,6 +221,15 @@ func NewRaftClusterSim(cfg config.ClusterConfig, simCfg SimConfig) (*RaftCluster
 			incarnation: 1,
 			maxBatch:    simCfg.MaxEntriesPerBatch,
 		}
+		if simCfg.EnableRSM {
+			m, rerr := sim.newNodeMachine(n.incarnation)
+			if rerr != nil {
+				_ = st.Close()
+				sim.Close()
+				return nil, rerr
+			}
+			n.rsm = m
+		}
 		eng, eff, err := raft.NewEngine(sim.now, sim.makeEngineCfg(id, n.incarnation, rng.nextU64(), n.maxBatch), st)
 		if err != nil {
 			_ = st.Close()
@@ -230,7 +256,7 @@ func NewRaftClusterSim(cfg config.ClusterConfig, simCfg SimConfig) (*RaftCluster
 }
 
 func (s *RaftClusterSim) makeEngineCfg(nodeID string, inc, seed uint64, maxBatch int) raft.EngineConfig {
-	return raft.EngineConfig{
+	cfg := raft.EngineConfig{
 		Cluster:            s.cfg,
 		LocalNodeID:        nodeID,
 		Incarnation:        inc,
@@ -244,6 +270,15 @@ func (s *RaftClusterSim) makeEngineCfg(nodeID string, inc, seed uint64, maxBatch
 		ConsumerMode:       "transcript",
 		AllowNoConsumer:    s.simCfg.AllowNoConsumer,
 	}
+	if s.simCfg.EnableRSM {
+		cfg.ConsumerAttached = true
+		cfg.ConsumerMode = "replicated-rsm"
+		cfg.AllowNoConsumer = false
+		cfg.ResolveWaitersOnApply = true
+		cfg.RequireLeaderNoopApplied = true
+		cfg.MaxPendingWaiters = 64
+	}
+	return cfg
 }
 
 func (s *RaftClusterSim) Close() {
@@ -396,6 +431,8 @@ func (s *RaftClusterSim) CrashNode(nodeID string, powerLoss bool) error {
 	n.store = nil
 	n.attempts = nil
 	n.consumer = nil
+	n.rsm = nil
+	n.pendingAck = nil
 	n.crashed = true
 	if powerLoss {
 		n.mfs.CrashPowerLoss()
@@ -410,6 +447,9 @@ func (s *RaftClusterSim) CrashNode(nodeID string, powerLoss bool) error {
 		Detail:      fmt.Sprintf("power_loss=%v", powerLoss),
 	}
 	s.trace = append(s.trace, ev)
+	if s.simCfg.EnableRSM {
+		s.onRSMNodeCrash(nodeID, n.incarnation)
+	}
 	return s.verifyOracleStep("crash:"+nodeID, []TraceEvent{ev})
 }
 
@@ -431,6 +471,16 @@ func (s *RaftClusterSim) RecoverNode(nodeID string) error {
 	n.store = st
 	n.attempts = alloc
 	n.consumer = raft.NewTranscriptConsumer()
+	if s.simCfg.EnableRSM {
+		m, rerr := s.newNodeMachine(n.incarnation)
+		if rerr != nil {
+			_ = st.Close()
+			return rerr
+		}
+		n.rsm = m
+		n.pendingAck = nil
+		s.onRSMNodeRecover(nodeID, n.incarnation)
+	}
 	n.crashed = false
 	eng, eff, err := raft.NewEngine(s.now, s.makeEngineCfg(nodeID, n.incarnation, s.rng.nextU64(), n.maxBatch), st)
 	if err != nil {
@@ -507,11 +557,16 @@ func (s *RaftClusterSim) DeliverDue() error {
 func (s *RaftClusterSim) deliverMsg(m *InFlightMsg) error {
 	pol := s.links[m.From][m.To]
 	if pol.Blocked {
-		// Partition/blocked links drop or return error for pending outbound RPCs cleanly.
+		// Partition/blocked links fail outbound RPCs or return attempt timeout error for dropped replies
+		// so peer inflight slots never wedge permanently across partition heal.
 		if m.Kind == MsgRequest {
 			s.enqueueNetworkError(m, errors.New("link partitioned"))
+			return nil
 		}
-		return nil
+		if m.OpErr == nil {
+			m.OpErr = errors.New("link partitioned (response blocked)")
+		}
+		m.FrameBytes = nil
 	}
 
 	if m.Kind == MsgRequest {
@@ -684,6 +739,9 @@ func (s *RaftClusterSim) applyTransition(nodeID string, n *simNode, action strin
 }
 
 func (s *RaftClusterSim) drainNodeConsumer(nodeID string, n *simNode) error {
+	if s.simCfg.EnableRSM {
+		return s.drainRSMConsumer(nodeID, n)
+	}
 	for {
 		rec, ok := n.eng.PopNextCommitRecord()
 		if !ok {
@@ -769,12 +827,21 @@ func (s *RaftClusterSim) recordAndEnqueueEffects(nodeID string, n *simNode, acti
 		}
 	}
 
+	if s.simCfg.EnableRSM {
+		s.recordRSMDiagAndWaiters(nodeID, n, action, eff)
+	}
 	return s.verifyOracleStep(action, stepEvents)
 }
 
 func (s *RaftClusterSim) verifyOracleStep(label string, events []TraceEvent) error {
 	cp := s.Snapshot(label)
-	return s.oracle.VerifyCheckpoint(cp, events)
+	if err := s.oracle.VerifyCheckpoint(cp, events); err != nil {
+		return err
+	}
+	if s.simCfg.EnableRSM {
+		return s.verifyRSMOracleStep()
+	}
+	return nil
 }
 
 // Snapshot builds an independent immutable ClusterCheckpoint of all 3 nodes.

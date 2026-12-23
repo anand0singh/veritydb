@@ -175,6 +175,10 @@ func runConsensusRun(args []string, stdout, stderr io.Writer) int {
 			snap.NodeID, snap.ClusterID, dir, rt.PeerAddr(), rt.ClientAddr(), uint64(selGen))
 	}
 
+	return awaitRuntimeLifecycle(rt, stopOnStdinEOF, stderr, jsonOut)
+}
+
+func awaitRuntimeLifecycle(rt *server.ConsensusRuntime, stopOnStdinEOF bool, stderr io.Writer, jsonOut bool) int {
 	sigCtx, cancelSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancelSig()
 

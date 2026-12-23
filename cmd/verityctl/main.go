@@ -1,7 +1,7 @@
 // Command verityctl is the VerityDB human and automation CLI client.
-// In Phase 04, single-node local atomic transactions, explicit v1->v2 upgrade,
-// and MVCC storage commands (verityctl local ...) plus Phase 01 inspection commands
-// are supported; distributed/replicated commands remain refused with ERR_NOT_IMPLEMENTED.
+// Supports Phase 07 narrow one-attempt replicated client commands (`verityctl client status|txn|transfer|read`),
+// Phase 04 single-node local atomic WAL storage (`verityctl local ...`), and Phase 01 model inspection.
+// Top-level session/SDK commands remain refused honestly with ERR_NOT_IMPLEMENTED until Phases 08-12.
 package main
 
 import (
@@ -46,10 +46,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runModel(args[1:], stdout, stderr)
 	case "local":
 		return runLocal(args[1:], stdout, stderr)
+	case "client":
+		return runClient(args[1:], stdout, stderr)
 	case "init-session", "txn", "put", "get", "get-many", "delete", "add", "transfer", "status", "resume":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityctl %q is not implemented in %s (client cluster routing, RSM execution, and durable sessions are deferred to Phases 07-12; use verityctl local or verityd consensus)", args[0], protocol.PhaseIdentifier))
+			"verityctl %q is not implemented in %s (durable sessions and full SDK routing belong to Phases 08-12; use `verityctl client` for Phase 07 one-attempt ops)", args[0], protocol.PhaseIdentifier))
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -79,8 +81,12 @@ Supported commands:
   local status --dir <path> [--json]
   local verify --dir <path> [--expected-id HEX] [--json]
   local export --dir <path> [--history] [--at-version N] [--max-export-bytes N] [--out FILE] [--json]
+  client status (--endpoint <url> | --config <path>) [--json]
+  client txn --endpoint <url> --file <json-path> [--attempt-id ID] [--structured] [--json]
+  client transfer --endpoint <url> --client-id HEX --seq N --src KEY --dst KEY --amount N [--json]
+  client read --endpoint <url> --mode <LOCAL|HISTORICAL> [--version N] (--key S | --key-b64 B)... [--json]
 
-Unsupported distributed cluster commands (exit 1 with ERR_NOT_IMPLEMENTED):
+Unsupported distributed SDK / durable session commands (exit 1 with ERR_NOT_IMPLEMENTED):
   init-session, txn, put, get, get-many, delete, add, transfer, status, resume`)
 }
 
@@ -151,12 +157,13 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"local verify",
 			"local export",
 			"local export --history",
+			"client status (one-attempt)",
+			"client txn (one-attempt, non-retrying)",
+			"client transfer (one-attempt, non-retrying)",
+			"client read (LOCAL | HISTORICAL)",
 		},
 		UnsupportedCapabilities: []string{
-			"durable-session-dedup-and-exactly-once-retry (Phase 08; local client_id+sequence NOT deduplicated)",
-			"distributed-transport-client-forwarding (peer transport lives in verityd transport; client routing Phase 07-12)",
-			"client-raft-consensus-submission (peer-only consensus lives in verityd consensus; client cluster execution Phase 07)",
-			"replicated-state-machine (Phase 07)",
+			"durable-session-dedup-and-exactly-once-retry (Phase 08; local and replicated client_id+sequence NOT deduplicated)",
 			"linearizable-read-barriers (Phase 09)",
 			"recovery-snapshots-and-compaction (Phase 10-11)",
 			"client-sdk-and-cluster-launcher (Phase 12)",

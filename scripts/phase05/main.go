@@ -266,11 +266,28 @@ func runWithMode(mode string, runner cmdRunner) int {
 		"./cmd/verityd", "./internal/server", "./internal/transport", "./internal/transport/wire", "./internal/transport/httppeer")
 	if isoRec.Status == "PASS" {
 		raw, _ := os.ReadFile(isoRec.OutputPath)
-		forbidden := []string{"veritydb/internal/storage", "veritydb/internal/transaction", "veritydb/internal/testkit", "veritydb/internal/transport/sim"}
-		for _, f := range forbidden {
-			if strings.Contains(string(raw), f) {
-				isoRec.Status = "FAIL"
-				isoRec.Note = "forbidden import detected: " + f
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			rootPkg := fields[0]
+			isTransport := strings.HasPrefix(rootPkg, "veritydb/internal/transport")
+			for _, tok := range fields[1:] {
+				dep := strings.Trim(tok, "[]")
+				if dep == "veritydb/internal/storage" || dep == "veritydb/internal/storage/journal" ||
+					strings.HasPrefix(dep, "veritydb/internal/testkit") || dep == "veritydb/internal/transport/sim" {
+					isoRec.Status = "FAIL"
+					isoRec.Note = "forbidden import detected in " + rootPkg + ": " + dep
+					break
+				}
+				if isTransport && (dep == "veritydb/internal/transaction" || dep == "veritydb/internal/storage/mvcc" || dep == "veritydb/internal/statemachine") {
+					isoRec.Status = "FAIL"
+					isoRec.Note = "transport isolation violation in " + rootPkg + ": " + dep
+					break
+				}
+			}
+			if isoRec.Status == "FAIL" {
 				break
 			}
 		}

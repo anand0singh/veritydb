@@ -130,7 +130,6 @@ func TestCLISubprocessUnsupported(t *testing.T) {
 		bin  string
 		args []string
 	}{
-		{"verityd", []string{"serve", "--json"}},
 		{"verityd", []string{"start", "--json"}},
 		{"verityd", []string{"status", "--json"}},
 		{"verityctl", []string{"put", "--json"}},
