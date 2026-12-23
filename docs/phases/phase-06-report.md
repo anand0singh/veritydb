@@ -3,10 +3,10 @@
 **Document ID:** `FTTDB-P06-REPORT-01`  
 **Specification:** `FTTDB-P06-01` rev 1.0 (`FTTDB-MASTER-01` rev 1.0)  
 **Active Protocol / Build ID:** `phase-06` / `0.6.0-raft`  
-**Toolchain & Host:** `go1.27.1`, `windows/amd64`, `CGO_ENABLED=0`  
-**Verified Clean Code Commit:** `5b7def0` (`feat(phase-05,phase-06): VerityDB peer transport, fault simulator, and Raft consensus`)  
-**Canonical Phase 06 Evidence:** [`artifacts/phase-06/20261222T203428Z-36224/manifest.json`](../../artifacts/phase-06/20261222T203428Z-36224/manifest.json) (`SourceRevision`: `5b7def0`, `SourceSHA256`: `ef50243252648d61459565428a2b125f3b0d926dbe3692ac6aa78b6f7a8b5d79`, `DurationMS`: `229799`)  
-**Clean Phase 05 Regression Run:** [`artifacts/phase-05/20261222T202947Z/manifest.json`](../../artifacts/phase-05/20261222T202947Z/manifest.json) (`27/28 PASS`, `0 FAIL`, `1 BLOCKED` on `go_test_race`)
+**Authoritative Gate Environment:** `go1.27.1`, `linux/amd64` (`WSL2 Ubuntu`, `ext4`, `gcc 15.2.0`, `CGO_ENABLED=1`)  
+**Verified Clean Code Commit:** `dea12af` (built on `5b7def0`)  
+**Canonical Linux `GO` Evidence:** [`artifacts/phase-06/20261223T022057Z-48122/manifest.json`](../../artifacts/phase-06/20261223T022057Z-48122/manifest.json) (`SourceRevision`: `dea12af`, `SourceSHA256`: `6abfba3a13ed1245419ebd961945978f24ac7447f3f26b814eb5348de0da50cc`, `DurationMS`: `247439`)  
+**Prior Windows Baseline Evidence (`5b7def0`):** [`artifacts/phase-06/20261222T203428Z-36224/manifest.json`](../../artifacts/phase-06/20261222T203428Z-36224/manifest.json) (`35/36 PASS`, `go_test_race` `BLOCKED` on Windows `CGO_ENABLED=0`) & [`artifacts/phase-05/20261222T202947Z/manifest.json`](../../artifacts/phase-05/20261222T202947Z/manifest.json) (`27/28 PASS`, `go_test_race` `BLOCKED`)
 
 ---
 
@@ -16,13 +16,13 @@
 | :--- | :---: | :--- |
 | Format, Vet & Cross-Arch Build | **PASS** | `gofmt -l .` clean; native `go vet ./...`, `linux/amd64` vet, `linux/arm64` vet, `linux/386` build, `darwin/amd64` pkg build PASS |
 | Production Build-Graph Isolation | **PASS** | `pkg_isolation_audit` & `TestP06INT11` confirm zero imports of `storage*`, `transaction`, `testkit*`, `transport/sim`, or `testing` |
-| Full Repository Regression & Phase 06 Suites | **PASS** | `go_test_all` (`147,528 ms`), `raftstore`, `raft`, `raftsim` (120 seeds + Section 9.3), `TestP06*` processes (`17.234s`), `3×` repeatability PASS |
-| Bounded Fuzzing, Coverage & Benchmarks | **PASS** | `76.3%` combined statement coverage (non-cached `-count=1`); `FuzzRaftStoreFormats`, `FuzzDecodeEnvelope`, `FuzzDecodeCommand` (`0` fails); OSFS/ModeledFS/loopback benchmarks PASS |
-| Authoritative Linux POSIX Runtime | **BLOCKED** | Non-Linux host (`windows/amd64`): live `flock`, `fsync(dirfd)`, `renameat2(RENAME_NOREPLACE)`, and POSIX `SIGKILL` recovery pending |
-| Race Detector (`go test -race -count=1 ./...`) | **BLOCKED** | `CGO_ENABLED=0` and no `gcc` compiler on host ([`go_test_race.log`](../../artifacts/phase-06/20261222T203428Z-36224/go_test_race.log): `go: -race requires cgo; enable cgo by setting CGO_ENABLED=1`) |
-| **Aggregate Phase 06 Decision** | **`NO-GO`** | **35/36 checks PASS, 0 FAIL, 1 BLOCKED** (`81/85` requirements PASS, `4/85` BLOCKED solely by `-race`/Linux host -> fail-closed `NO-GO`, exit `1`) |
+| Full Repository Regression & Phase 06 Suites | **PASS** | `go_test_all` (`95,784 ms`), `raftstore`, `raft`, `raftsim` (120 seeds + Section 9.3), `TestP06*` processes (`11.888s`), `3×` repeatability (`5,947 ms`) all PASS |
+| Authoritative Linux `ext4` POSIX Runtime | **PASS** | Executed live on Linux `ext4` (`flock`, `fsync(dirfd)`, `renameat2`, subprocess crash/kill recovery): `authoritative_linux_verified: true` |
+| Race Detector (`go test -race -count=1 ./...`) | **PASS** | Executed with `CGO_ENABLED=1` & `gcc 15.2.0` (`go_test_race.log`, `101,435 ms`): zero data races across all packages (`tests` `93.941s`) |
+| Bounded Fuzzing, Coverage & Benchmarks | **PASS** | `77.1%` combined statement coverage (`-count=1`); `FuzzRaftStoreFormats`, `FuzzDecodeEnvelope`, `FuzzDecodeCommand` (`0` fails); ext4/loopback benchmarks PASS |
+| **Aggregate Phase 06 Decision** | **`GO`** | **36/36 checks PASS, 0 FAIL, 0 BLOCKED** (`85/85` requirements PASS -> **Phase 07 admission gate cleared**) |
 
-VerityDB Phase 06 passes every build, static analysis, durability-ordering, deterministic oracle, live concurrent runtime, multi-process crash/partition, fuzzing, and cross-phase regression gate executable on Windows. Because `-race` (`cgo`/`gcc`) and authoritative Linux `ext4` POSIX runtime execution remain unverified on this Windows host, the admission gate is **honestly `NO-GO`** until verified on a cgo-capable Linux host.
+VerityDB Phase 06 has cleared **every** functional, durability, POSIX `ext4` filesystem, multi-process crash/partition, `-race` concurrency (`CGO_ENABLED=1`), build-graph isolation, simulator oracle, fuzzing, and cross-phase regression gate on Linux (`20261223T022057Z-48122`), achieving an unambiguous **`Final Decision: GO`**. Note also that the Linux `-count=3` repeatability run surfaced and fixed an ephemeral port close-then-rebind race in `TestConsensusRuntimeShutdownTimeoutPreservesStoreLock` (`dea12af`, verified `10×` under `-race` before the final gate).
 
 ---
 
@@ -98,13 +98,13 @@ All binary integers are big-endian, reserved byte fields must be zero, every CRC
 5. **Volatile `CommitIndex` & `ConsumedIndex` Recovery (`P06-INT-06`):** `CommitIndex` and `ConsumedIndex` are *not* blindly read from an untrusted disk checkpoint or unconfirmed follower suffix; after full restart, nodes recover durable `(Term, VotedFor, Log)` at `CommitIndex=0, ConsumedIndex=0` and advance again only after current-term leadership re-establishes commit knowledge, rejecting any attempt to feed uncommitted entries to `CommitConsumer`.
 
 ### 4.2 Section 9.3 Reachable Counterexample & Leader-Kill-After-Ack Trace
-- **`TestP06CMT04ReachableOldTermCounterexample`** ([`go_test_raftsim.log`](../../artifacts/phase-06/20261222T203428Z-36224/go_test_raftsim.log)):
+- **`TestP06CMT04ReachableOldTermCounterexample`** ([`go_test_raftsim.log`](../../artifacts/phase-06/20261223T022057Z-48122/go_test_raftsim.log)):
   - Drives `node-1 (A)`, `node-2 (B)`, `node-3 (C)` via legal elections and `MaxEntriesPerBatch=1` to term 3 where entry `e` at `(index=2, term=1)` sits on majority `{A, C}` while `CommitIndex=1` and `B` holds `(index=2, term=2)`.
   - **Branch 1 (`branch1_preserve_e_with_term3_noop`):** `A` elects in term 3 and commits its term-3 no-op at index 3 (`CommitIndex=3`), indirectly committing `e` (`trace=ce188089a7e539c3`, `59` events).
   - **Branch 2 (`branch2_overwrite_e_in_term4`):** `[3@3]` from `A->C` is blocked and `A` isolated; `B` wins term 4 over `{B, C}` (`lastTerm 2 > 1`) and replicates `(2,2)` and `(3,4)` over `C`, legitimately overwriting uncommitted `e` (`trace=f0637811f78edda8`).
   - **Negative Oracle Proof:** Mutating `A`'s checkpoint to claim `CommitIndex=2` in term 3 is immediately rejected by independent `RaftOracle`: `oracle: leader node-1 committed index 2 from old term 1 in term 3 (P06-INV-15 violated!)`.
-- **`TestP06INT05LeaderKilledAfterDiagnosticAcknowledgment`** ([`go_test_p06_processes.log`](../../artifacts/phase-06/20261222T203428Z-36224/go_test_p06_processes.log)):
-  - Across `5` live OS subprocess trials (`verityraftfixd`), killing the leader immediately after committed diagnostic acknowledgment triggers successor election + catch-up + new committed entry preserving the prior acknowledged `CommandSHA256` in `[305.7524ms, 244.7812ms, 303.2457ms, 302.6766ms, 322.3774ms]` (`min=244.7812ms`, `median=303.2457ms`, `max=322.3774ms`).
+- **`TestP06INT05LeaderKilledAfterDiagnosticAcknowledgment`** ([`go_test_p06_processes.log`](../../artifacts/phase-06/20261223T022057Z-48122/go_test_p06_processes.log)):
+  - Across `5` live Linux OS subprocess trials (`verityraftfixd`), killing the leader (`SIGKILL`) immediately after committed diagnostic acknowledgment triggers successor election + catch-up + new committed entry preserving the prior acknowledged `CommandSHA256` in `[316.235801ms, 641.291402ms, 268.116201ms, 250.678901ms, 254.170101ms]` (`min=250.678901ms`, `median=268.116201ms`, `max=641.291402ms`).
 
 ### 4.3 Adversarial Critic Audit Fixes Applied
 1. **`[HIGH]` Outbound `rpcSem` saturation stall ([`internal/raft/node.go`](../../internal/raft/node.go)):** Returning early when `rpcSem` (`32` max concurrent RPC goroutines) was full previously left `peerProgress.inflight == true` permanently. Fixed by routing saturated RPCs through shared `applyRPCResult(..., errOutboundRPCSaturated)` to clear `inflight` and arm `retryTimer`; verified by `TestNodeOutboundRPCSemSaturationRecovery` (`PASS`).
@@ -156,49 +156,49 @@ go run ./cmd/verityd consensus run --config /tmp/cluster.json --node node-1 --da
 
 ---
 
-## 7. Complete Verification Evidence (`5b7def0` / `run-20261222T203428Z-36224`)
+## 7. Complete Verification Evidence (`dea12af` / Linux `run-20261223T022057Z-48122`)
 
-### 7.1 Check Ledger (`35 PASS`, `0 FAIL`, `1 BLOCKED`)
+### 7.1 Check Ledger (`36 PASS`, `0 FAIL`, `0 BLOCKED`)
 
 | Check | Status | Duration | Command |
 | :--- | :---: | ---: | :--- |
-| `go_version` / `go_env` / `go_list_packages` / `go_list_modules` | **PASS** | 49 / 51 / 681 / 53 ms | `go version`, `go env ...`, `go list ./...`, `go list -m all` |
-| `gofmt_check` | **PASS** | 194 ms | `gofmt -l .` (empty / clean) |
-| `go_vet` / `go_vet_linux_amd64` / `go_vet_linux_arm64` | **PASS** | 722 / 653 / 2,753 ms | `go vet ./...` across host, `linux/amd64`, `linux/arm64` |
-| `go_build_linux_386` / `go_build_darwin_amd64_pkg` | **PASS** | 1,904 / 1,040 ms | `linux/386` full build; `darwin/amd64` `fsutil`/`raftstore`/`raft` build |
-| `pkg_isolation_audit` | **PASS** | 497 ms | Production `go list -f '{{.ImportPath}} {{.Deps}}'` boundary check |
-| `build_verityd` / `verityctl` / `veritycluster` / `verityfixd` / `verityraftfixd` | **PASS** | 1,143–1,177 ms | All 5 binaries compiled to disposable temp dir |
-| `smoke_verityd_*` (`capabilities`, `config_check`, `consensus init/verify`, `serve` refused, `uninit run` refused) | **PASS** | 16–93 ms | Verified CLI JSON outputs & fail-closed exit codes (`0` vs `1`) |
-| `go_test_all` | **PASS** | 147,528 ms | `go test -count=1 ./...` (entire repository Phases 01–06) |
-| `go_test_raftstore` / `go_test_raft` / `go_test_raftsim` | **PASS** | 2,961 / 4,234 / 3,225 ms | Explicit Phase 06 unit, crash-cut, live HTTP, and simulator suites |
-| `go_test_p06_processes` | **PASS** | 18,526 ms | `go test -v -count=1 ./tests -run TestP06` (`TestP06INT01..09, 11`) |
-| `go_test_repeat_p06` | **PASS** | 8,610 ms | `go test -count=3 ./internal/{fsutil,raftstore,raft,testkit/raftsim,server} ./cmd/verityd` |
-| `go_test_race` | **BLOCKED** | 57 ms | `go test -race -count=1 ./...` (`go: -race requires cgo`) |
-| `go_test_cover_p06` / `go_tool_cover_func` | **PASS** | 6,408 / 298 ms | `-count=1` non-cached statement coverage across Phase 06 packages |
-| `go_fuzz_raftstore_formats` / `wire_envelope` / `model_command` | **PASS** | 5,416 / 3,788 / 3,857 ms | Bounded fuzz smokes across Phases 01, 05, 06 decoders |
-| `go_bench_p06_raftstore` / `go_bench_p06_raft` | **PASS** | 4,570 / 5,423 ms | OSFS sync append, suffix rewrite scaling, CPU commit, 3-node loopback commit |
+| `go_version` / `go_env` / `go_list_packages` / `go_list_modules` | **PASS** | 134 / 137 / 231 / 145 ms | `go version`, `go env ...`, `go list ./...`, `go list -m all` |
+| `gofmt_check` | **PASS** | 123 ms | `gofmt -l .` (empty / clean) |
+| `go_vet` / `go_vet_linux_amd64` / `go_vet_linux_arm64` | **PASS** | 467 / 467 / 470 ms | `go vet ./...` across host, `linux/amd64`, `linux/arm64` |
+| `go_build_linux_386` / `go_build_darwin_amd64_pkg` | **PASS** | 1,706 / 222 ms | `linux/386` full build; `darwin/amd64` `fsutil`/`raftstore`/`raft` build |
+| `pkg_isolation_audit` | **PASS** | 208 ms | Production `go list -f '{{.ImportPath}} {{.Deps}}'` boundary check |
+| `build_verityd` / `verityctl` / `veritycluster` / `verityfixd` / `verityraftfixd` | **PASS** | 443–823 ms | All 5 binaries compiled to disposable temp dir |
+| `smoke_verityd_*` (`capabilities`, `config_check`, `consensus init/verify`, `serve` refused, `uninit run` refused) | **PASS** | 3–24 ms | Verified CLI JSON outputs & fail-closed exit codes (`0` vs `1`) |
+| `go_test_all` | **PASS** | 95,784 ms | `go test -count=1 ./...` (entire repository Phases 01–06 on Linux `ext4`) |
+| `go_test_raftstore` / `go_test_raft` / `go_test_raftsim` | **PASS** | 998 / 2,069 / 1,914 ms | Explicit Phase 06 unit, crash-cut, live HTTP, and simulator suites |
+| `go_test_p06_processes` | **PASS** | 12,598 ms | `go test -v -count=1 ./tests -run TestP06` (`TestP06INT01..09, 11` on Linux) |
+| `go_test_repeat_p06` | **PASS** | 5,947 ms | `go test -count=3 ./internal/{fsutil,raftstore,raft,testkit/raftsim,server} ./cmd/verityd` |
+| `go_test_race` | **PASS** | 101,435 ms | `go test -race -count=1 ./...` (`CGO_ENABLED=1`, `gcc 15.2.0` on Linux; `0` races) |
+| `go_test_cover_p06` / `go_tool_cover_func` | **PASS** | 3,087 / 416 ms | `-count=1` non-cached statement coverage across Phase 06 packages |
+| `go_fuzz_raftstore_formats` / `wire_envelope` / `model_command` | **PASS** | 4,155 / 2,825 / 2,519 ms | Bounded fuzz smokes across Phases 01, 05, 06 decoders |
+| `go_bench_p06_raftstore` / `go_bench_p06_raft` | **PASS** | 3,177 / 2,326 ms | Linux `ext4` sync append, suffix rewrite scaling, CPU commit, 3-node loopback commit |
 
-### 7.2 Coverage, Fuzzing, Simulator & Benchmark Measurements (`20261222T203428Z-36224`)
+### 7.2 Coverage, Fuzzing, Simulator & Benchmark Measurements (`20261223T022057Z-48122`, Linux `ext4`)
 - **Statement Coverage (`go_test_cover_p06.log`, `go_tool_cover_func.log`, non-cached):**
-  - `veritydb/internal/raftstore`: **`78.5%`** | `veritydb/internal/raft`: **`86.4%`** | `veritydb/internal/testkit/raftsim`: **`82.5%`** | `veritydb/internal/server`: **`78.6%`** | `veritydb/internal/fsutil`: `0.0%` standalone (covered via `raftstore`, `storage`, `server`, `tests`) | **Combined Total: `76.3%`**.
+  - `veritydb/internal/raftstore`: **`78.5%`** | `veritydb/internal/raft`: **`85.6%`** | `veritydb/internal/testkit/raftsim`: **`82.5%`** | `veritydb/internal/server`: **`78.6%`** | `veritydb/internal/fsutil`: `0.0%` standalone (covered via `raftstore`, `storage`, `server`, `tests`) | **Combined Total: `77.1%`**.
 - **Bounded Fuzzing (`8` workers, `0` failures):**
-  - `FuzzRaftStoreFormats` (`3s`): `179,123` execs (`59,681/sec`), corpus `50 -> 52`.
-  - `FuzzDecodeEnvelope` (`2s`): `130,330` execs (`63,132/sec`), corpus `56 -> 57`.
-  - `FuzzDecodeCommand` (`2s`): `144,387` execs (`68,285/sec`), corpus `46 -> 46`.
+  - `FuzzRaftStoreFormats` (`3s`): `164,199` execs (`54,729/sec`), corpus `28 -> 41`.
+  - `FuzzDecodeEnvelope` (`2s`): `110,343` execs (`46,709/sec`), corpus `21 -> 28`.
+  - `FuzzDecodeCommand` (`2s`): `110,256` execs (`53,067/sec`), corpus `34 -> 40`.
 - **Simulator Determinism (`go_test_raftsim.log`, `manifest.json -> scenario_runs`):**
   - `120` adversarial fault seeds (`20,918` events) invariant-clean and converged after recovery.
-  - Exact Replay (`seed=42`, `120` fault steps + `50` healed steps): `188` events, `max_committed=6`, `replay_match=true`, SHA-256 `bb26f393a4a85295a2f810fa5510a5b5dc6a4db62285a59e9ca24431be979aa3` ([`raftsim_seed42_trace.jsonl`](../../artifacts/phase-06/20261222T203428Z-36224/raftsim_seed42_trace.jsonl)).
-- **Benchmarks (`Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz`, `windows/amd64`, `-benchtime=500ms`):**
+  - Exact Replay (`seed=42`, `120` fault steps + `50` healed steps): `188` events, `max_committed=6`, `replay_match=true`, SHA-256 `bb26f393a4a85295a2f810fa5510a5b5dc6a4db62285a59e9ca24431be979aa3` ([`raftsim_seed42_trace.jsonl`](../../artifacts/phase-06/20261223T022057Z-48122/raftsim_seed42_trace.jsonl)).
+- **Benchmarks (`Intel(R) Core(TM) i5-10300H CPU @ 2.50GHz`, `linux/amd64`, `ext4`, `-benchtime=500ms`):**
 
 | Benchmark | Substrate / Scope | Iterations | Latency | Bytes / op | Allocs / op |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `BenchmarkRaftStoreAppendSyncOSFS-8` | Real NTFS `WriteAll` + `FlushFileBuffers` (`Sync`) | 960 | `1,014,107 ns/op` | 3,457 B | 25 |
-| `BenchmarkRaftStoreReplaceSuffixScaling/retained=10-8` | `ModeledFS` generation log rewrite (`N=10`) | 16,652 | `31,184 ns/op` | 23,790 B | 195 |
-| `BenchmarkRaftStoreReplaceSuffixScaling/retained=500-8` | `ModeledFS` generation log rewrite (`N=500`) | 1,219 | `651,074 ns/op` | 493,186 B | 5,591 |
-| `BenchmarkComputeMajorityCommit-8` | Pure CPU quorum intersection scan | 4,522,574 | `128.7 ns/op` | 80 B | 3 |
-| `BenchmarkLiveThreeNodeCommitSync-8` | Live 3-node loopback HTTP Raft quorum commit | 344 | `1,881,138 ns/op` | 541,755 B | 802 |
+| `BenchmarkRaftStoreAppendSyncOSFS-8` | Linux `ext4` `WriteAll` + `fsync` | 262 | `2,317,234 ns/op` | 3,450 B | 25 |
+| `BenchmarkRaftStoreReplaceSuffixScaling/retained=10-8` | `ModeledFS` generation log rewrite (`N=10`) | 19,762 | `28,226 ns/op` | 19,174 B | 147 |
+| `BenchmarkRaftStoreReplaceSuffixScaling/retained=500-8` | `ModeledFS` generation log rewrite (`N=500`) | 1,129 | `620,415 ns/op` | 487,437 B | 5,542 |
+| `BenchmarkComputeMajorityCommit-8` | Pure CPU quorum intersection scan | 3,452,559 | `171.7 ns/op` | 80 B | 3 |
+| `BenchmarkLiveThreeNodeCommitSync-8` | Live 3-node loopback HTTP Raft quorum commit (`ext4`) | 93 | `5,556,078 ns/op` | 84,146 B | 758 |
 
-### 7.3 Complete Phase 06 Requirements Traceability Matrix (`85` IDs: `81` `PASS`, `4` `BLOCKED`)
+### 7.3 Complete Phase 06 Requirements Traceability Matrix (`85` IDs: `85` `PASS`, `0` `BLOCKED`)
 
 #### Parent & Protocol Invariants (`RAFT-01..03`, `P06-INV-01..24`)
 | ID | Status | Verification Tests |
@@ -234,15 +234,15 @@ go run ./cmd/verityd consensus run --config /tmp/cluster.json --node node-1 --da
 #### Durability, Election, AppendEntries, Commitment & Integration Catalog (`P06-DUR/ELC/APP/CMT/INT`)
 | Range / IDs | Status & Mapped Verification Tests |
 | :--- | :--- |
-| `P06-DUR-01..12` | **`11 PASS`**, **`1 BLOCKED` (`P06-DUR-02` includes `go_test_race`)**: `TestP06DUR01ExplicitGenesisAndIdentity`, `TestP06DUR02ExclusiveDirectoryOwnership` (*BLOCKED `-race`*), `TestP06DUR03BinaryGoldenFormatsAndExactBounds`, `TestP06DUR04HardStateTransitionsAndIllegalVoteChanges`, `TestP06DUR05HardStateReplacementCrashCuts`, `TestP06DUR06OrdinaryAppendAndRestart`, `TestP06DUR07TornAppendTailVersusCompleteCorruption` + `FuzzRaftStoreFormats`, `TestP06DUR08SuffixGenerationReplacement`, `TestP06DUR09GenerationReplacementCrashMatrix`, `TestP06DUR10IOFaultsAndFailClosedState`, `TestP06DUR11LogicalIndexTermAndCapacityArithmetic`, `TestP06DUR12CrossFileConsistencyAndLossDetection`. *(Plus critic regression `TestRaftStoreNextTempPathNonENOENTNoSpin`.)* |
+| `P06-DUR-01..12` | **`12 PASS`**, **`0 BLOCKED`**: `TestP06DUR01ExplicitGenesisAndIdentity`, `TestP06DUR02ExclusiveDirectoryOwnership`, `TestP06DUR03BinaryGoldenFormatsAndExactBounds`, `TestP06DUR04HardStateTransitionsAndIllegalVoteChanges`, `TestP06DUR05HardStateReplacementCrashCuts`, `TestP06DUR06OrdinaryAppendAndRestart`, `TestP06DUR07TornAppendTailVersusCompleteCorruption` + `FuzzRaftStoreFormats`, `TestP06DUR08SuffixGenerationReplacement`, `TestP06DUR09GenerationReplacementCrashMatrix`, `TestP06DUR10IOFaultsAndFailClosedState`, `TestP06DUR11LogicalIndexTermAndCapacityArithmetic`, `TestP06DUR12CrossFileConsistencyAndLossDetection`. *(Plus critic regression `TestRaftStoreNextTempPathNonENOENTNoSpin`.)* |
 | `P06-ELC-01..12` | **`12 PASS`**: `TestP06ELC01GenesisElectionAndDistinctGrants`, `TestP06ELC02VoteFreshnessMatrix`, `TestP06ELC03OneVotePerTermAndDuplicateGrants`, `TestP06ELC04PersistedVoteAfterProcessCrash`, `TestP06ELC05CandidateCrashAfterSelfVote`, `TestP06ELC06SplitVoteAndEventualProgress`, `TestP06ELC07StaleTimerGenerationAndDeniedVoteTimeout`, `TestP06ELC08HigherTermFromRequestWithNoLogMatch`, `TestP06ELC09HigherTermFromLateCorrelatedResponse`, `TestP06ELC10OldGrantsAndRoleTransition`, `TestP06ELC11ExactlyOneLeadershipNoopAndExhaustion`, `TestP06ELC12GeneratedElectionSafety`. |
 | `P06-APP-01..10` | **`10 PASS`**: `TestP06APP01GenesisAndOrdinaryDurableAppend`, `TestP06APP02MissingPredecessorAndConflictHints`, `TestP06APP03OverlappingPrefixAndAppendMissingSuffix`, `TestP06APP04HeartbeatAndShortMatchingBatchPreserveTail`, `TestP06APP05FirstGenuineConflictAndSuffixReplacement`, `TestP06APP06SameTermIndexWithDifferentBytes`, `TestP06APP07ProtectedPrefixOverwriteRefusal`, `TestP06APP08BoundedFollowerCommitKnowledge`, `TestP06APP09TermRejectionCancellationAndPersistenceFailure`, `TestP06APP10WireBoundsAndMalformedEntryIsolation`. |
-| `P06-CMT-01..12` | **`11 PASS`**, **`1 BLOCKED` (`P06-CMT-11` includes `go_test_race`)**: `TestP06CMT01SelfOnlyDurabilityIsNotQuorum`, `TestP06CMT02MajorityOfTwoWithOneFailedFollower`, `TestP06CMT03ExactQuorumArithmeticAndCurrentTermPredicate`, `TestP06CMT04ReachableOldTermCounterexample`, `TestP06CMT05StaleSuccessesAfterLeadershipChange`, `TestP06CMT06And07MonotoneMatchAndExactValidation`, `TestP06CMT08BacktrackingAndAcceleratedHintBounds`, `TestP06CMT09BatchSizingAndCatchUpFairness`, `TestP06CMT10LeaderCompletenessThroughRepeatedElections`, `TestP06CMT11And12TranscriptWaitersAndTokens` (*BLOCKED `-race` on `P06-CMT-11`*), `TestP06CMT11And12TranscriptWaitersAndTokens` + `TestNodeCancelProposalWithoutDeletingLog` (`P06-CMT-12`). |
-| `P06-INT-01..12` | **`10 PASS`**, **`2 BLOCKED` (`P06-INT-09`, `P06-INT-12` include `go_test_race`)**: `TestP06INT01RealThreeProcessElectionAndDurableProgress`, `TestP06INT02AbruptFollowerCrashBeforeAndAfterAppendSync`, `TestP06INT03LeaderFailureBeforeDurableMajority`, `TestP06INT04MajorityStoredReplyLostLeaderCrash`, `TestP06INT05LeaderKilledAfterDiagnosticAcknowledgment`, `TestP06INT06RestartAllAndReacquireCommitKnowledge`, `TestP06INT07IsolatedOldLeaderAndAsymmetricConnectivity`, `TestP06INT08NoMajorityRefusalAndLaterRecovery`, `TestP06INT09ConsumerOrderFailuresAndRestartFencing` + `TestNodeSlowAndFailingConsumerIsolation` (*BLOCKED `-race`*), `TestP06INT10GeneratedFaultSchedulesAndReplay`, `TestP06INT11BuildGraphIsolationAndRuntimeSecurity` + `TestConsensusRuntimeLifecycleRollbackAndTruthfulAPI` + `TestVeritydConsensusCLIInitVerifyAndRunFailure` + `TestNodeLifecycleElectionProposeAndProbe`, `scripts/phase06/main.go` + `TestPhase06VerifyRunnerFailurePropagation` + `TestRequirementsRegistryConsistency` (*BLOCKED `-race` / non-Linux host*). |
+| `P06-CMT-01..12` | **`12 PASS`**, **`0 BLOCKED`**: `TestP06CMT01SelfOnlyDurabilityIsNotQuorum`, `TestP06CMT02MajorityOfTwoWithOneFailedFollower`, `TestP06CMT03ExactQuorumArithmeticAndCurrentTermPredicate`, `TestP06CMT04ReachableOldTermCounterexample`, `TestP06CMT05StaleSuccessesAfterLeadershipChange`, `TestP06CMT06And07MonotoneMatchAndExactValidation`, `TestP06CMT08BacktrackingAndAcceleratedHintBounds`, `TestP06CMT09BatchSizingAndCatchUpFairness`, `TestP06CMT10LeaderCompletenessThroughRepeatedElections`, `TestP06CMT11And12TranscriptWaitersAndTokens` + `TestNodeCancelProposalWithoutDeletingLog` (`P06-CMT-11..12`). |
+| `P06-INT-01..12` | **`12 PASS`**, **`0 BLOCKED`**: `TestP06INT01RealThreeProcessElectionAndDurableProgress`, `TestP06INT02AbruptFollowerCrashBeforeAndAfterAppendSync`, `TestP06INT03LeaderFailureBeforeDurableMajority`, `TestP06INT04MajorityStoredReplyLostLeaderCrash`, `TestP06INT05LeaderKilledAfterDiagnosticAcknowledgment`, `TestP06INT06RestartAllAndReacquireCommitKnowledge`, `TestP06INT07IsolatedOldLeaderAndAsymmetricConnectivity`, `TestP06INT08NoMajorityRefusalAndLaterRecovery`, `TestP06INT09ConsumerOrderFailuresAndRestartFencing` + `TestNodeSlowAndFailingConsumerIsolation`, `TestP06INT10GeneratedFaultSchedulesAndReplay`, `TestP06INT11BuildGraphIsolationAndRuntimeSecurity` + `TestConsensusRuntimeLifecycleRollbackAndTruthfulAPI` + `TestVeritydConsensusCLIInitVerifyAndRunFailure` + `TestNodeLifecycleElectionProposeAndProbe`, `scripts/phase06/main.go` + `TestPhase06VerifyRunnerFailurePropagation` + `TestRequirementsRegistryConsistency`. |
 
 ---
 
-## 8. Phase 07 Handover Contract, Risks & `NO-GO` Repair Plan
+## 8. Phase 07 Handover Contract, Risks & Gate Resolution
 
 ### 8.1 Exact Handover Interfaces & Threading Model (`internal/raft`, `internal/server`)
 - **Runtime Construction & Lifecycle ([`internal/server/consensus.go`](../../internal/server/consensus.go), [`internal/raft/node.go`](../../internal/raft/node.go)):**
@@ -260,10 +260,7 @@ go run ./cmd/verityd consensus run --config /tmp/cluster.json --node node-1 --da
   - `(*Node).Status(ctx) (EngineStatus, error)` and `ConsensusRuntime.StatusSnapshot()` expose `Role`, `CurrentTerm`, `LeaderHint`, `LeaderHintTerm`, `CommitIndex`, `ConsumedIndex`, `CurrentTermEntryCommitted`, `ConsumerFailed`, and `Healthy`.
   - Phase 04's `local.wal` (`internal/storage`) must **not** independently journal replicated commands; the Raft log generation files remain the sole distributed WAL.
 
-### 8.2 Known Unresolved Risks & Concrete `NO-GO` Repair Plan
-1. **Uncompacted Log & Full Suffix Rewrite Scaling:** Because snapshots (`MethodInstallSnapshot`, Phase 10) and log truncation (Phase 11) are disabled (`BaseIndex == 0`), retained entries grow toward `DefaultMaxRetainedEntries=131072` / `DefaultMaxRetainedBytes=256 MiB`, and `ReplaceSuffix` scales linearly with retained prefix size (`651,074 ns` at `500` entries). **Mitigation:** Phases 10–11 add verified snapshots and bounded prefix compaction.
+### 8.2 Known Unresolved Risks & Gate Resolution
+1. **Uncompacted Log & Full Suffix Rewrite Scaling:** Because snapshots (`MethodInstallSnapshot`, Phase 10) and log truncation (Phase 11) are disabled (`BaseIndex == 0`), retained entries grow toward `DefaultMaxRetainedEntries=131072` / `DefaultMaxRetainedBytes=256 MiB`, and `ReplaceSuffix` scales linearly with retained prefix size (`620,415 ns` at `500` entries). **Mitigation:** Phases 10–11 add verified snapshots and bounded prefix compaction.
 2. **Synchronous `ConsumeCommitted(rec)` Without `context.Context`:** Because `CommitConsumer.ConsumeCommitted` has no cancellation context, a blocked consumer stalls `Node.Close(ctx)` until `ConsumeCommitted` returns. **Handling:** `Node.Close` and `ConsensusRuntime.Shutdown` keep `Store.Close()` / `LOCK` held on timeout cleanly rather than racing; Phase 07's non-blocking/bounded apply engine must return promptly on shutdown.
-3. **`NO-GO` Repair Plan (Promoting Phase 06 to `GO`):**
-   - Check out clean commit `5b7def0` (or the final docs commit) on a cgo-capable Linux (`ext4`) host with `gcc` installed.
-   - Run `go test -race -count=1 ./...` and `go run ./scripts/phase06 --mode all`.
-   - Fix any Linux POSIX or `-race` finding if triggered, re-run until exit `0` (`Final Decision: GO`), update this report with the Linux manifest path, and tag the baseline before beginning Phase 07.
+3. **Linux + `-race` Gate Discharged (`GO`):** Verified on `linux/amd64` `ext4` with `gcc 15.2.0` (`CGO_ENABLED=1`) in run `20261223T022057Z-48122` (`dea12af`); `0` data races, `36/36` checks `PASS`, `85/85` Phase 06 requirements `PASS`, ready for Phase 07.
