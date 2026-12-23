@@ -125,7 +125,11 @@ func main() {
 	flag.Parse()
 
 	runID := time.Now().UTC().Format("20060102T150405Z") + fmt.Sprintf("-%d", os.Getpid()%10000)
-	runDir := filepath.Join(*outRoot, runID)
+	runDir, absErr := filepath.Abs(filepath.Join(*outRoot, runID))
+	if absErr != nil {
+		fmt.Fprintf(os.Stderr, "abs %s: %v\n", *outRoot, absErr)
+		os.Exit(1)
+	}
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "mkdir %s: %v\n", runDir, err)
 		os.Exit(1)

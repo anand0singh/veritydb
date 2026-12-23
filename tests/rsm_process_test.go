@@ -133,15 +133,30 @@ type rsmClusterHarness struct {
 	cl          *rsmclient.Client
 }
 
+func reserveUniqueLoopbackAddrs(t testing.TB, count int) []string {
+	t.Helper()
+	lns := make([]net.Listener, count)
+	addrs := make([]string, count)
+	for i := 0; i < count; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			for j := 0; j < i; j++ {
+				_ = lns[j].Close()
+			}
+			t.Fatal(err)
+		}
+		lns[i] = ln
+		addrs[i] = ln.Addr().String()
+	}
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
+	return addrs
+}
+
 func reserveLoopbackAddr(t testing.TB) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	return reserveUniqueLoopbackAddrs(t, 1)[0]
 }
 
 func newRSMClusterHarness(t testing.TB, withRelays bool, heartbeatMS, minElMS, maxElMS int) *rsmClusterHarness {
