@@ -502,7 +502,7 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **RAFT-01** | Durable `(CurrentTerm, VotedFor)` persistence before vote/term ack | §11, §25 | Phase 06 | VERIFIED NON-RACE (`-race`/POSIX BLOCKED on Windows) |
 | **RAFT-02** | Log matching & safe uncommitted suffix reconciliation | §11, §25 | Phase 06 | VERIFIED NON-RACE (`-race`/POSIX BLOCKED on Windows) |
 | **RAFT-03** | Current-term majority commitment restriction & leadership no-op | §11, §25 | Phase 06 | VERIFIED NON-RACE (`-race`/POSIX BLOCKED on Windows) |
-| **RSM-01** | Replicated applied-prefix ordering, proposal waiters, post-commit ack | §12, §25 | Phase 07 | VERIFIED NON-RACE (`-race`/Linux pending) |
+| **RSM-01** | Replicated applied-prefix ordering, proposal waiters, post-commit ack | §12, §25 | Phase 07 | VERIFIED `GO` (Linux `ext4`, `-race`, `20261223T141033Z-544`) |
 | **SESSION-01** | Replicated session table, original `OutcomeVersion` & result persistence | §8, §25 | Phase 08 | DEFERRED (Phase 08) |
 | **READ-01** | Quorum-committed read barrier & linearizable strong reads | §13, §25 | Phase 09 | DEFERRED (Phase 09) |
 | **SNAP-01** | Canonical recovery snapshot format & genesis-vs-snapshot replay equivalence | §14, §15, §25 | Phase 10 | DEFERRED (Phase 10) |
