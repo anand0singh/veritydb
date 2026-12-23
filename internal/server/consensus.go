@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,7 @@ import (
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/session"
 	"veritydb/internal/statemachine"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
@@ -140,11 +142,15 @@ func (b *rsmConsumerBridge) ConsumeCommittedResult(rec raft.CommitRecord, commit
 		}
 		ack.Outcome = raft.AppliedTxnOutcome{
 			HasResult:        true,
+			SessionDecision:  comp.SessionDecision,
 			Code:             comp.Terminal.Code,
 			OutcomeVersion:   uint64(comp.Terminal.OutcomeVersion),
 			HasFailure:       comp.Terminal.HasFailure,
 			Failure:          f,
 			EffectiveChanges: comp.Terminal.EffectiveChanges,
+			CanonicalResult:  bytes.Clone(comp.CanonicalResult),
+			RefusalCode:      comp.RefusalCode,
+			ExpectedSequence: comp.ExpectedSequence,
 		}
 	}
 	return ack
@@ -198,6 +204,12 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 	})
 	if err != nil {
 		return nil, err
+	}
+	if opts.EnableStateMachine {
+		if _, merr := st.ValidateAppSemanticsMarker(raftstore.AppSemanticsEpoch8); merr != nil {
+			_ = st.Close()
+			return nil, merr
+		}
 	}
 
 	inc := opts.Incarnation
@@ -409,6 +421,22 @@ func (c *ConsensusRuntime) triggerFatal(err error) {
 			_ = c.Shutdown(ctx)
 		}()
 	}
+}
+
+// ExportCombinedAt returns a canonical VDBSTA08 combined logical export at exact boundary.
+func (c *ConsensusRuntime) ExportCombinedAt(boundary uint64) (session.CombinedImage, error) {
+	if c.sm == nil {
+		return session.CombinedImage{}, model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "export", "state machine not enabled")
+	}
+	return c.sm.ExportCombinedAt(boundary)
+}
+
+// MachineMetrics returns aggregate fixed-label session retention and decision counters.
+func (c *ConsensusRuntime) MachineMetrics() (statemachine.MachineMetrics, error) {
+	if c.sm == nil {
+		return statemachine.MachineMetrics{}, model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "metrics", "state machine not enabled")
+	}
+	return c.sm.Metrics()
 }
 
 func (c *ConsensusRuntime) sampleCoherentRSM(node *raft.Node, ctx context.Context) (engSt raft.EngineStatus, pubApplied uint64, appliedTerm uint64, err error) {

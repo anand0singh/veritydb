@@ -15,13 +15,14 @@ import (
 	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/raft"
+	"veritydb/internal/session"
 	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/txncodec"
 	"veritydb/pkg/protocol"
 )
 
 const (
-	phase07RetryWarning        = "Phase 07 does not provide durable client retry deduplication; automatic resubmission after UNKNOWN can execute a second mutation at a new log index."
+	phase08RetryWarning        = "Outcome unknown for this attempt; retry strictly with the exact same client_id, sequence, and canonical command bytes."
 	maxEncodedReadHTTPResponse = 25 << 20 // covers 256 x 65536 base64 values + 256 keys + JSON metadata (< 23.5 MiB)
 )
 
@@ -34,6 +35,7 @@ func (c *ConsensusRuntime) emitRespAttempt(ev ResponseWriteEvent) {
 func (c *ConsensusRuntime) baseTxnResponse(attemptID string) protocol.ReplicatedTxnResponse {
 	return protocol.ReplicatedTxnResponse{
 		ProtocolVersion: protocol.ClientProtocolVersion1,
+		SemanticsEpoch:  protocol.SemanticsEpoch8,
 		ClusterID:       c.cfg.ClusterID.String(),
 		NodeID:          c.nodeID,
 		Incarnation:     protocol.Uint64String(c.opts.Incarnation),
@@ -157,6 +159,35 @@ func (c *ConsensusRuntime) handleReplicatedTxn(w http.ResponseWriter, r *http.Re
 			c.opts.ResponseHooks.OnBeforeTxnResponseWrite(propRes.Token, propRes.TxnOutcome.OutcomeVersion)
 		}
 
+		decision := propRes.TxnOutcome.SessionDecision
+		if decision == session.DecisionIdentityRefused {
+			var expPtr *protocol.Uint64String
+			if propRes.TxnOutcome.RefusalCode == model.ErrSequenceGap && propRes.TxnOutcome.ExpectedSequence > 0 {
+				v := protocol.Uint64String(propRes.TxnOutcome.ExpectedSequence)
+				expPtr = &v
+			}
+			resp.Classification = protocol.TxnTerminal
+			resp.Decision = session.DecisionIdentityRefused
+			resp.Refusal = &protocol.IdentityRefusalDTO{
+				Authority:          "replicated_raft_rsm",
+				Code:               propRes.TxnOutcome.RefusalCode,
+				CarryingEntryIndex: protocol.Uint64String(propRes.Token.Index),
+				EntryTerm:          protocol.Uint64String(propRes.AppliedTerm),
+				ExpectedSequence:   expPtr,
+			}
+			c.emitRespAttempt(ResponseWriteEvent{
+				NodeID:         c.nodeID,
+				Incarnation:    c.opts.Incarnation,
+				AttemptID:      attemptID,
+				Classification: string(resp.Classification) + ":" + decision,
+				Term:           propRes.AppliedTerm,
+				Index:          propRes.Token.Index,
+				StatusCode:     http.StatusOK,
+			})
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+
 		statusStr := "ok"
 		if propRes.TxnOutcome.Code != model.ResultOK {
 			statusStr = "rejected"
@@ -169,7 +200,12 @@ func (c *ConsensusRuntime) handleReplicatedTxn(w http.ResponseWriter, r *http.Re
 				Reason:  propRes.TxnOutcome.Failure.Reason,
 			}
 		}
+		canonB64 := ""
+		if len(propRes.TxnOutcome.CanonicalResult) > 0 {
+			canonB64 = base64.StdEncoding.EncodeToString(propRes.TxnOutcome.CanonicalResult)
+		}
 		resp.Classification = protocol.TxnTerminal
+		resp.Decision = decision
 		resp.Result = &protocol.ReplicatedTxnResultDTO{
 			Authority:          "replicated_raft_rsm",
 			Status:             statusStr,
@@ -180,13 +216,14 @@ func (c *ConsensusRuntime) handleReplicatedTxn(w http.ResponseWriter, r *http.Re
 			HasFailure:         propRes.TxnOutcome.HasFailure,
 			Failure:            failDTO,
 			EffectiveChanges:   propRes.TxnOutcome.EffectiveChanges,
-			NotDeduplicated:    true,
+			NotDeduplicated:    false,
+			CanonicalResultB64: canonB64,
 		}
 		c.emitRespAttempt(ResponseWriteEvent{
 			NodeID:         c.nodeID,
 			Incarnation:    c.opts.Incarnation,
 			AttemptID:      attemptID,
-			Classification: string(resp.Classification),
+			Classification: string(resp.Classification) + ":" + decision,
 			Term:           propRes.AppliedTerm,
 			Index:          propRes.Token.Index,
 			StatusCode:     http.StatusOK,
@@ -204,7 +241,7 @@ func (c *ConsensusRuntime) handleReplicatedTxn(w http.ResponseWriter, r *http.Re
 	}
 	env := protocol.ErrorEnvelopeFrom(errUnknown)
 	resp.Classification = protocol.TxnUnknown
-	resp.RetryWarning = phase07RetryWarning
+	resp.RetryWarning = phase08RetryWarning
 	resp.Error = &env
 	if propRes.Token.Index > 0 {
 		atTerm := protocol.Uint64String(propRes.Token.Term)

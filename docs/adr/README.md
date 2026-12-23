@@ -48,3 +48,9 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-042](ADR-042.md) | Pinned Recovery Read Target (`LocalReadReady`) and Applied Leadership No-op Readiness (`LeaderAdmissionReady`) | Accepted | Phase 07 |
 | [ADR-043](ADR-043.md) | Strict Client Envelope Codec (`internal/txncodec`), Explicit `LOCAL`/`HISTORICAL` Read Subset, and Phase 07 HTTP Boundaries | Accepted | Phase 07 |
 | [ADR-044](ADR-044.md) | One-Attempt Client Helper (`internal/rsmclient`, `verityctl client`) and Isolated `-rsm` Crash/Pause Fixture | Accepted | Phase 07 |
+| [ADR-045](ADR-045.md) | Fresh-Genesis Application Semantics Epoch (`VDBAPP01`) and Legacy Phase 07 Refusal | Accepted | Phase 08 |
+| [ADR-046](ADR-046.md) | Unbounded Retained Accepted Session Results and Resource Limits | Accepted | Phase 08 |
+| [ADR-047](ADR-047.md) | Consensus-Ordered Retries Without Local or Follower Cache Hits | Accepted | Phase 08 |
+| [ADR-048](ADR-048.md) | Canonical 90-Byte Accepted Result Codec (`VDBRES01`) vs. Carrying Decision vs. Attempt Envelope | Accepted | Phase 08 |
+| [ADR-049](ADR-049.md) | Combined Immutable Root Publication and Streaming `VDBSTA08` Logical Export | Accepted | Phase 08 |
+| [ADR-050](ADR-050.md) | Durable Client Session File (`VDBCLI08`), Stable Lock Ownership, and Explicit Local Receipt | Accepted | Phase 08 |

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"veritydb/internal/model"
+	"veritydb/internal/session"
 	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/transaction"
 	"veritydb/internal/transport/wire"
@@ -47,9 +48,11 @@ type Event struct {
 	Reason      string
 }
 
-// PublishedState holds one atomically published, mutually consistent root and entry identity.
+// PublishedState holds one atomically published, mutually consistent root (user MVCC histories,
+// immutable client session table, boundary, and entry identity). Separate atomic pointers are prohibited.
 type PublishedState struct {
 	Root        *mvcc.Root
+	Sessions    *session.Table
 	Boundary    uint64
 	AppliedTerm uint64
 	EntryKind   wire.EntryKind
@@ -70,15 +73,30 @@ type CommitDelivery struct {
 
 // ApplyCompletion is the immutable completion envelope returned by Machine after publishing root Index.
 type ApplyCompletion struct {
-	Incarnation    uint64
-	Generation     uint64
-	Index          uint64
-	Term           uint64
-	Kind           wire.EntryKind
-	PayloadSHA256  [32]byte
-	AppliedVersion uint64
-	HasTerminal    bool
-	Terminal       transaction.TerminalResult
+	Incarnation      uint64
+	Generation       uint64
+	Index            uint64
+	Term             uint64
+	Kind             wire.EntryKind
+	PayloadSHA256    [32]byte
+	AppliedVersion   uint64
+	HasTerminal      bool
+	SessionDecision  string // ACCEPTED_NEW | ACCEPTED_REPLAY | IDENTITY_REFUSED (empty for NOOP)
+	Terminal         transaction.TerminalResult
+	CanonicalResult  []byte          // exact 90-byte VDBRES01 bytes for ACCEPTED_NEW / ACCEPTED_REPLAY
+	RefusalCode      model.ErrorCode // ERR_REQUEST_ID_CONFLICT | ERR_SEQUENCE_GAP for IDENTITY_REFUSED
+	ExpectedSequence uint64          // populated only for ERR_SEQUENCE_GAP
+	EvalInvoked      bool            // true iff pure transaction evaluator executed for this entry
+}
+
+// CombinedDecision captures the deterministic per-carrying-entry output of TransitionCombined.
+type CombinedDecision struct {
+	SessionDecision  string
+	Terminal         transaction.TerminalResult
+	CanonicalResult  []byte
+	RefusalCode      model.ErrorCode
+	ExpectedSequence uint64
+	EvalInvoked      bool
 }
 
 // TranscriptRecord captures deterministic applied metadata for replay verification without retaining raw user keys/values.
@@ -88,6 +106,9 @@ type TranscriptRecord struct {
 	Kind             wire.EntryKind
 	PayloadSHA256    [32]byte
 	HasTerminal      bool
+	SessionDecision  string
+	RefusalCode      model.ErrorCode
+	ExpectedSequence uint64
 	Code             model.BusinessResultCode
 	OutcomeVersion   uint64
 	HasFailure       bool
@@ -101,6 +122,9 @@ type TranscriptRecord struct {
 // Production daemons (verityd) leave Hooks nil.
 type TestHooks struct {
 	OnBeforePrepare                     func(index uint64, kind wire.EntryKind, term uint64)
+	OnBeforeClassify                    func(index uint64, clientID model.ClientID, seq model.Sequence)
+	OnAfterUserDelta                    func(index uint64, preparedRoot *mvcc.Root, res *transaction.TerminalResult)
+	OnAfterSessionPrep                  func(index uint64, preparedRoot *mvcc.Root, preparedSessions *session.Table, decision string)
 	OnAfterPrepareBeforePublish         func(index uint64, prepared *mvcc.Root, res *transaction.TerminalResult)
 	OnAfterPublishBeforeReturn          func(index uint64, published *mvcc.Root, res *transaction.TerminalResult)
 	InjectErrorBeforePublish            func(index uint64) error
@@ -136,6 +160,11 @@ type Machine struct {
 	trMu          sync.Mutex
 	transcript    []TranscriptRecord
 	totalApplied  uint64
+	evalCalls     uint64
+	newCount      uint64
+	replayCount   uint64
+	conflictCount uint64
+	gapCount      uint64
 	lastTerm      uint64
 	readViewHooks *mvcc.ReadViewHooks
 }
@@ -175,6 +204,7 @@ func NewMachine(opts Options) (*Machine, error) {
 	}
 	initial := &PublishedState{
 		Root:        mvcc.NewRoot(),
+		Sessions:    session.NewTable(),
 		Boundary:    0,
 		AppliedTerm: 0,
 	}
@@ -277,6 +307,169 @@ func validatePreparedCoherence(priorRoot *mvcc.Root, nextIndex uint64, prep tran
 // ApplyCommitted verifies delivery authorization and consecutive order, prepares the deterministic
 // transition privately against the preceding immutable root, publishes the next root in one atomic store,
 // and returns the matching completion metadata. Any internal or integrity error latches FatalErr permanently.
+// TransitionCombined evaluates one deterministic committed entry at nextIndex against
+// the preceding combined immutable root (priorRoot, priorSessions) using Phase 08 session
+// deduplication rules. No early cache hit, clock, disk, or external side effect is performed.
+func TransitionCombined(
+	priorRoot *mvcc.Root,
+	priorSessions *session.Table,
+	nextIndex uint64,
+	kind wire.EntryKind,
+	payload []byte,
+	limits model.Limits,
+	hooks *TestHooks,
+) (*mvcc.Root, *session.Table, *CombinedDecision, error) {
+	if priorRoot == nil {
+		return nil, nil, nil, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.root", "nil priorRoot")
+	}
+	if priorSessions == nil {
+		priorSessions = session.NewTable()
+	}
+	if err := limits.Validate(); err != nil {
+		return nil, nil, nil, err
+	}
+	curVer := priorRoot.Version()
+	if curVer == math.MaxUint64 || nextIndex == 0 || nextIndex != curVer+1 {
+		return nil, nil, nil, model.FormatCodedError(model.ErrLimitExceeded, model.CategoryValidation, "statemachine.index",
+			"cannot advance root boundary from %d to %d", curVer, nextIndex)
+	}
+
+	switch kind {
+	case wire.EntryKindNoop:
+		if len(payload) != 0 {
+			return nil, nil, nil, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "statemachine.noop",
+				"committed system no-op at index %d carries non-empty payload (%d bytes)", nextIndex, len(payload))
+		}
+		nextRoot, err := priorRoot.ApplyBatch(nextIndex, nil)
+		if err != nil {
+			return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.noop",
+				"failed advancing boundary for system no-op", err)
+		}
+		if nextRoot == nil || nextRoot.Version() != nextIndex || nextRoot.TotalRecords() != priorRoot.TotalRecords() {
+			return nil, nil, nil, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.noop",
+				"system no-op transition violated immutability or boundary invariant")
+		}
+		return nextRoot, priorSessions, nil, nil
+
+	case wire.EntryKindUserTxn:
+		cmd, err := model.DecodeUserCommand(payload, limits)
+		if err != nil {
+			return nil, nil, nil, model.WrapError(model.ErrCorruption, model.CategoryCorruption, "statemachine.payload",
+				fmt.Sprintf("invalid committed VDBC payload at index %d", nextIndex), err)
+		}
+		canon, err := model.EncodeUserCommand(cmd, limits)
+		if err != nil {
+			return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.payload",
+				fmt.Sprintf("failed canonical re-encode at index %d", nextIndex), err)
+		}
+		if !bytes.Equal(canon, payload) {
+			return nil, nil, nil, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "statemachine.payload",
+				"committed VDBC payload at index %d is non-canonical", nextIndex)
+		}
+		fp := model.Fingerprint(sha256.Sum256(canon))
+
+		if hooks != nil && hooks.OnBeforeClassify != nil {
+			hooks.OnBeforeClassify(nextIndex, cmd.ClientID, cmd.Sequence)
+		}
+		cl := session.Classify(priorSessions, cmd, fp, curVer)
+		switch cl.Action {
+		case session.ActionFatal:
+			return nil, nil, nil, cl.Err
+
+		case session.ActionRefuseConflict:
+			nextRoot, err := priorRoot.ApplyBatch(nextIndex, nil)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.conflict",
+					"failed advancing boundary for conflict refusal", err)
+			}
+			return nextRoot, priorSessions, &CombinedDecision{
+				SessionDecision: session.DecisionIdentityRefused,
+				RefusalCode:     model.ErrRequestIDConflict,
+			}, nil
+
+		case session.ActionRefuseGap:
+			nextRoot, err := priorRoot.ApplyBatch(nextIndex, nil)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.gap",
+					"failed advancing boundary for gap refusal", err)
+			}
+			return nextRoot, priorSessions, &CombinedDecision{
+				SessionDecision:  session.DecisionIdentityRefused,
+				RefusalCode:      model.ErrSequenceGap,
+				ExpectedSequence: cl.ExpectedSequence,
+			}, nil
+
+		case session.ActionReplayAccepted:
+			if cl.Matched == nil || cl.CachedResult == nil {
+				return nil, nil, nil, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.replay",
+					"missing cached result on REPLAY_ACCEPTED classification")
+			}
+			if cl.Matched.OriginalVersion == 0 || cl.Matched.OriginalVersion >= nextIndex {
+				return nil, nil, nil, model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.replay",
+					"invalid original_version %d for replay carrying index %d", cl.Matched.OriginalVersion, nextIndex)
+			}
+			nextRoot, err := priorRoot.ApplyBatch(nextIndex, nil)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.replay",
+					"failed advancing boundary for accepted replay", err)
+			}
+			return nextRoot, priorSessions, &CombinedDecision{
+				SessionDecision: session.DecisionAcceptedReplay,
+				Terminal:        cl.CachedResult.ToTerminalResult(),
+				CanonicalResult: bytes.Clone(cl.Matched.ResultBytes),
+				EvalInvoked:     false,
+			}, nil
+
+		case session.ActionAcceptNew:
+			prep, err := transaction.Prepare(priorRoot, nextIndex, cmd, limits)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.prepare",
+					fmt.Sprintf("transaction preparation invariant failure at index %d", nextIndex), err)
+			}
+			if err := validatePreparedCoherence(priorRoot, nextIndex, prep); err != nil {
+				return nil, nil, nil, err
+			}
+			res := prep.Result.Clone()
+			if hooks != nil && hooks.OnAfterUserDelta != nil {
+				hooks.OnAfterUserDelta(nextIndex, prep.NextRoot, cloneTermPtr(&res))
+			}
+
+			accepted, err := session.AcceptedResultFromTerminal(cmd, fp, res)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.result",
+					"failed constructing accepted result", err)
+			}
+			resBytes, err := session.EncodeAcceptedResult(accepted)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.result",
+					"failed encoding VDBRES01 accepted result", err)
+			}
+			nextSessions, err := priorSessions.ApplyNew(cmd, fp, nextIndex, resBytes)
+			if err != nil {
+				return nil, nil, nil, model.WrapError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.session",
+					"failed appending accepted session record", err)
+			}
+			if hooks != nil && hooks.OnAfterSessionPrep != nil {
+				hooks.OnAfterSessionPrep(nextIndex, prep.NextRoot, nextSessions, session.DecisionAcceptedNew)
+			}
+			return prep.NextRoot, nextSessions, &CombinedDecision{
+				SessionDecision: session.DecisionAcceptedNew,
+				Terminal:        res,
+				CanonicalResult: bytes.Clone(resBytes),
+				EvalInvoked:     true,
+			}, nil
+
+		default:
+			return nil, nil, nil, model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.session",
+				"unhandled session action %q", cl.Action)
+		}
+
+	default:
+		return nil, nil, nil, model.FormatCodedError(model.ErrInvariantViolation, model.CategoryCorruption, "statemachine.kind",
+			"unsupported committed entry kind %d at index %d", kind, nextIndex)
+	}
+}
+
 func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 	if m == nil {
 		return ApplyCompletion{}, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine", "nil Machine")
@@ -292,8 +485,8 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 			"delivery incarnation %d does not match live machine incarnation %d", del.Incarnation, m.incarnation)
 	}
 	curState := m.state.Load()
-	if curState == nil || curState.Root == nil {
-		return ApplyCompletion{}, m.latchFatal(model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.state", "missing published state"))
+	if curState == nil || curState.Root == nil || curState.Sessions == nil {
+		return ApplyCompletion{}, m.latchFatal(model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.state", "missing published combined state"))
 	}
 	curVer := curState.Root.Version()
 	if curVer == math.MaxUint64 || del.Index == 0 || del.Index != curVer+1 {
@@ -324,9 +517,22 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 		}
 	}
 
-	nextRoot, resPtr, err := Transition(curState.Root, del.Index, del.Kind, ownedPayload, m.limits)
+	nextRoot, nextSessions, dec, err := TransitionCombined(curState.Root, curState.Sessions, del.Index, del.Kind, ownedPayload, m.limits, m.hooks)
 	if err != nil {
 		return ApplyCompletion{}, m.latchFatal(err)
+	}
+
+	var resPtr *transaction.TerminalResult
+	reasonStr := "NOOP"
+	if dec != nil {
+		reasonStr = dec.SessionDecision
+		if dec.SessionDecision != session.DecisionIdentityRefused {
+			cp := dec.Terminal.Clone()
+			resPtr = &cp
+			reasonStr = dec.SessionDecision + ":" + string(dec.Terminal.Code)
+		} else {
+			reasonStr = dec.SessionDecision + ":" + string(dec.RefusalCode)
+		}
 	}
 
 	digestHex := hex.EncodeToString(digest[:8])
@@ -337,7 +543,7 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 		Kind:        del.Kind,
 		DigestHex:   digestHex,
 		EventKind:   EventApplyPrepared,
-		Reason:      entryKindReason(del.Kind, resPtr),
+		Reason:      reasonStr,
 	})
 
 	if m.hooks != nil && m.hooks.OnAfterPrepareBeforePublish != nil {
@@ -346,6 +552,7 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 
 	nextState := &PublishedState{
 		Root:        nextRoot,
+		Sessions:    nextSessions,
 		Boundary:    nextRoot.Version(),
 		AppliedTerm: del.Term,
 		EntryKind:   del.Kind,
@@ -359,22 +566,38 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 		PayloadSHA256: digest,
 	}
 	var outTerm transaction.TerminalResult
-	if resPtr != nil {
-		outTerm = resPtr.Clone()
+	var outCanon []byte
+	var sessDecision string
+	var refCode model.ErrorCode
+	var expSeq uint64
+	var evalInvoked bool
+
+	if dec != nil {
 		trRec.HasTerminal = true
-		trRec.Code = outTerm.Code
-		trRec.OutcomeVersion = uint64(outTerm.OutcomeVersion)
-		trRec.EffectiveChanges = outTerm.EffectiveChanges
-		if outTerm.HasFailure && outTerm.Failure != nil {
-			trRec.HasFailure = true
-			trRec.FailureSection = outTerm.Failure.Section
-			trRec.FailureIndex = outTerm.Failure.Index
-			trRec.FailureReason = outTerm.Failure.Reason
+		sessDecision = dec.SessionDecision
+		trRec.SessionDecision = dec.SessionDecision
+		refCode = dec.RefusalCode
+		trRec.RefusalCode = dec.RefusalCode
+		expSeq = dec.ExpectedSequence
+		trRec.ExpectedSequence = dec.ExpectedSequence
+		evalInvoked = dec.EvalInvoked
+		if dec.SessionDecision != session.DecisionIdentityRefused {
+			outTerm = dec.Terminal.Clone()
+			outCanon = bytes.Clone(dec.CanonicalResult)
+			trRec.Code = outTerm.Code
+			trRec.OutcomeVersion = uint64(outTerm.OutcomeVersion)
+			trRec.EffectiveChanges = outTerm.EffectiveChanges
+			if outTerm.HasFailure && outTerm.Failure != nil {
+				trRec.HasFailure = true
+				trRec.FailureSection = outTerm.Failure.Section
+				trRec.FailureIndex = outTerm.Failure.Index
+				trRec.FailureReason = outTerm.Failure.Reason
+			}
 		}
 	}
-	m.appendTranscript(trRec, del.Term)
+	m.appendTranscript(trRec, del.Term, evalInvoked)
 
-	// Single linear publication step: readers capture this entire PublishedState atomically.
+	// Single linear publication step: readers capture the entire combined (Root, Sessions, Boundary) atomically.
 	m.state.Store(nextState)
 	m.emitEvent(Event{
 		Incarnation: m.incarnation,
@@ -383,7 +606,7 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 		Kind:        del.Kind,
 		DigestHex:   digestHex,
 		EventKind:   EventRootPublished,
-		Reason:      entryKindReason(del.Kind, resPtr),
+		Reason:      reasonStr,
 	})
 
 	if m.hooks != nil && m.hooks.OnAfterPublishBeforeReturn != nil {
@@ -391,15 +614,20 @@ func (m *Machine) ApplyCommitted(del CommitDelivery) (ApplyCompletion, error) {
 	}
 
 	comp := ApplyCompletion{
-		Incarnation:    m.incarnation,
-		Generation:     del.Generation,
-		Index:          del.Index,
-		Term:           del.Term,
-		Kind:           del.Kind,
-		PayloadSHA256:  digest,
-		AppliedVersion: nextRoot.Version(),
-		HasTerminal:    resPtr != nil,
-		Terminal:       outTerm,
+		Incarnation:      m.incarnation,
+		Generation:       del.Generation,
+		Index:            del.Index,
+		Term:             del.Term,
+		Kind:             del.Kind,
+		PayloadSHA256:    digest,
+		AppliedVersion:   nextRoot.Version(),
+		HasTerminal:      dec != nil,
+		SessionDecision:  sessDecision,
+		Terminal:         outTerm,
+		CanonicalResult:  outCanon,
+		RefusalCode:      refCode,
+		ExpectedSequence: expSeq,
+		EvalInvoked:      evalInvoked,
 	}
 	if m.hooks != nil && m.hooks.InjectInvalidCompletionAfterPublish != nil && m.hooks.InjectInvalidCompletionAfterPublish(del.Index) {
 		badErr := model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.completion",
@@ -543,10 +771,89 @@ func (m *Machine) ExportCurrentAt(boundary uint64) (mvcc.DiagnosticImage, error)
 	return rv.ExportCurrent()
 }
 
-func (m *Machine) appendTranscript(rec TranscriptRecord, term uint64) {
+// ExportCombinedAt captures a canonical VDBSTA08 combined logical export (MVCC histories +
+// retained client sessions) at exact boundary version <= published boundary.
+func (m *Machine) ExportCombinedAt(boundary uint64) (session.CombinedImage, error) {
+	st, err := m.Snapshot()
+	if err != nil {
+		return session.CombinedImage{}, err
+	}
+	if boundary > st.Boundary {
+		return session.CombinedImage{}, model.FormatCodedError(model.ErrVersionNotApplied, model.CategoryConsistency, "boundary",
+			"requested combined export boundary %d exceeds published boundary %d", boundary, st.Boundary)
+	}
+	return session.BuildCombinedState(st.Root, st.Sessions, boundary, m.maxExportBytes)
+}
+
+// MachineMetrics returns fixed-label aggregate retention and decision counters.
+type MachineMetrics struct {
+	Boundary             uint64 `json:"boundary"`
+	EvaluatorInvocations uint64 `json:"evaluator_invocations"`
+	AcceptedNewCount     uint64 `json:"accepted_new_count"`
+	AcceptedReplayCount  uint64 `json:"accepted_replay_count"`
+	ConflictCount        uint64 `json:"conflict_count"`
+	GapCount             uint64 `json:"gap_count"`
+	SessionCount         uint64 `json:"session_count"`
+	AcceptedRecordCount  uint64 `json:"accepted_record_count"`
+	CanonicalResultBytes uint64 `json:"canonical_result_bytes"`
+}
+
+// Metrics returns a coherent snapshot of aggregate session retention and deterministic decision counts.
+func (m *Machine) Metrics() (MachineMetrics, error) {
+	st, err := m.Snapshot()
+	if err != nil {
+		return MachineMetrics{}, err
+	}
+	sStats := st.Sessions.Stats()
+	m.trMu.Lock()
+	mm := MachineMetrics{
+		Boundary:             st.Boundary,
+		EvaluatorInvocations: m.evalCalls,
+		AcceptedNewCount:     m.newCount,
+		AcceptedReplayCount:  m.replayCount,
+		ConflictCount:        m.conflictCount,
+		GapCount:             m.gapCount,
+		SessionCount:         sStats.SessionCount,
+		AcceptedRecordCount:  sStats.AcceptedRecordCount,
+		CanonicalResultBytes: sStats.CanonicalResultBytes,
+	}
+	m.trMu.Unlock()
+	return mm, nil
+}
+
+// ReplaceSessionTableForTest swaps the session table on the latest state for whitebox corruption tests (P08-SEM-10).
+// Production code must never call this method.
+func (m *Machine) ReplaceSessionTableForTest(tbl *session.Table) {
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	cur := m.state.Load()
+	if cur == nil {
+		return
+	}
+	next := *cur
+	next.Sessions = tbl
+	m.state.Store(&next)
+}
+
+func (m *Machine) appendTranscript(rec TranscriptRecord, term uint64, evalInvoked bool) {
 	m.trMu.Lock()
 	defer m.trMu.Unlock()
 	m.totalApplied++
+	if evalInvoked {
+		m.evalCalls++
+	}
+	switch rec.SessionDecision {
+	case session.DecisionAcceptedNew:
+		m.newCount++
+	case session.DecisionAcceptedReplay:
+		m.replayCount++
+	case session.DecisionIdentityRefused:
+		if rec.RefusalCode == model.ErrRequestIDConflict {
+			m.conflictCount++
+		} else if rec.RefusalCode == model.ErrSequenceGap {
+			m.gapCount++
+		}
+	}
 	m.lastTerm = term
 	m.transcript = append(m.transcript, rec)
 	if len(m.transcript) > m.transcriptCap {
@@ -576,6 +883,11 @@ func EncodeTranscript(recs []TranscriptRecord) []byte {
 		buf = append(buf, r.PayloadSHA256[:]...)
 		if r.HasTerminal {
 			buf = append(buf, 1)
+			buf = binary.BigEndian.AppendUint16(buf, uint16(len(r.SessionDecision)))
+			buf = append(buf, r.SessionDecision...)
+			buf = binary.BigEndian.AppendUint16(buf, uint16(len(r.RefusalCode)))
+			buf = append(buf, r.RefusalCode...)
+			buf = binary.BigEndian.AppendUint64(buf, r.ExpectedSequence)
 			buf = binary.BigEndian.AppendUint16(buf, uint16(len(r.Code)))
 			buf = append(buf, r.Code...)
 			buf = binary.BigEndian.AppendUint64(buf, r.OutcomeVersion)

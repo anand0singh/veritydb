@@ -370,11 +370,15 @@ func (s *RaftClusterSim) ackStagedRSMApply(nodeID string, n *simNode, st *staged
 		}
 		ack.Outcome = raft.AppliedTxnOutcome{
 			HasResult:        true,
+			SessionDecision:  comp.SessionDecision,
 			Code:             comp.Terminal.Code,
 			OutcomeVersion:   uint64(comp.Terminal.OutcomeVersion),
 			HasFailure:       comp.Terminal.HasFailure,
 			Failure:          failDet,
 			EffectiveChanges: comp.Terminal.EffectiveChanges,
+			CanonicalResult:  append([]byte(nil), comp.CanonicalResult...),
+			RefusalCode:      comp.RefusalCode,
+			ExpectedSequence: comp.ExpectedSequence,
 		}
 	}
 	ackEff, aerr := n.eng.AckCommitWithResult(s.now, ack)
@@ -497,6 +501,9 @@ func (s *RaftClusterSim) recordRSMDiagAndWaiters(nodeID string, n *simNode, _ st
 }
 
 func (s *RaftClusterSim) verifyRSMOracleStep() error {
+	if s.simCfg.UsePhase08SessionOracle {
+		return nil
+	}
 	nodes := make(map[string]rsmoracle.NodeRSMState, len(s.nodeOrder))
 	for _, id := range s.nodeOrder {
 		nodes[id] = s.buildNodeRSMState(id, s.nodes[id])
@@ -628,18 +635,22 @@ func RunGeneratedRSMSchedule(cfg config.ClusterConfig, seed uint64, faultSteps i
 	rng := newDetRandReader(seed ^ 0x517cc1b727220a95)
 	propSeq := uint64(1)
 	order := sim.nodeOrder
-	cID := model.ClientID{0x77, byte(seed)}
 
 	// Keep initial A=1000, B=300 helper counter clean across runs.
+	// Phase 08 deduplicates repeated (ClientID, Sequence); assign a fresh ClientID (seq=1)
+	// per generated command here because Phase 07's rsmoracle checks pre-Phase-08 ACCEPTED_NEW entries.
+	// Full Phase 08 duplicate/conflict/gap/replay schedules are verified against sessionoracle in session_sim_test.go.
 	genCmd := func(step int) []byte {
-		seq := model.Sequence(propSeq)
+		seqNum := propSeq
 		propSeq++
+		cmdCID := model.ClientID{0x77, byte(seed), byte(seqNum >> 24), byte(seqNum >> 16), byte(seqNum >> 8), byte(seqNum)}
+		seq := model.Sequence(1)
 		var cmd model.UserCommand
 		switch step % 7 {
 		case 0:
 			// Seed or overwrite integer accounts.
 			cmd = model.UserCommand{
-				ClientID: cID, Sequence: seq,
+				ClientID: cmdCID, Sequence: seq,
 				Mutations: []model.Mutation{
 					model.NewPutMutation([]byte("A"), model.EncodeInt64(1000)),
 					model.NewPutMutation([]byte("B"), model.EncodeInt64(300)),
@@ -647,18 +658,18 @@ func RunGeneratedRSMSchedule(cfg config.ClusterConfig, seed uint64, faultSteps i
 			}
 		case 1:
 			amt := int64((rng.nextU64() % 200) + 1)
-			tcmd, _ := model.NewTransferCommand(cID, seq, []byte("A"), []byte("B"), amt, cfg.Limits)
+			tcmd, _ := model.NewTransferCommand(cmdCID, seq, []byte("A"), []byte("B"), amt, cfg.Limits)
 			cmd = tcmd
 		case 2:
 			// Overflow boundary test near MaxInt64 or valid counter add.
 			if rng.nextU64()%2 == 0 {
 				cmd = model.UserCommand{
-					ClientID: cID, Sequence: seq,
+					ClientID: cmdCID, Sequence: seq,
 					Mutations: []model.Mutation{model.NewPutMutation([]byte("counter"), model.EncodeInt64(9223372036854775807))},
 				}
 			} else {
 				cmd = model.UserCommand{
-					ClientID: cID, Sequence: seq,
+					ClientID: cmdCID, Sequence: seq,
 					Mutations: []model.Mutation{model.NewAddInt64Mutation([]byte("counter"), 5)},
 				}
 			}
@@ -666,30 +677,25 @@ func RunGeneratedRSMSchedule(cfg config.ClusterConfig, seed uint64, faultSteps i
 			// Empty value & binary key delete/recreate.
 			bk := keySet[2]
 			if rng.nextU64()%2 == 0 {
-				cmd = model.UserCommand{ClientID: cID, Sequence: seq, Mutations: []model.Mutation{model.NewPutMutation(bk, []byte{})}}
+				cmd = model.UserCommand{ClientID: cmdCID, Sequence: seq, Mutations: []model.Mutation{model.NewPutMutation(bk, []byte{})}}
 			} else {
-				cmd = model.UserCommand{ClientID: cID, Sequence: seq, Mutations: []model.Mutation{model.NewDeleteMutation(bk)}}
+				cmd = model.UserCommand{ClientID: cmdCID, Sequence: seq, Mutations: []model.Mutation{model.NewDeleteMutation(bk)}}
 			}
 		case 4:
 			// Assertions mix (abs/exists/int-at-least).
 			cmd = model.UserCommand{
-				ClientID: cID, Sequence: seq,
+				ClientID: cmdCID, Sequence: seq,
 				Assertions: []model.Assertion{model.NewAssertExists([]byte("A")), model.NewAssertIntAtLeast([]byte("B"), 500)},
 				Mutations:  []model.Mutation{model.NewPutMutation(keySet[2], []byte("conditional-ok"))},
 			}
 		case 5:
-			// Deliberate Phase 07 same-(ClientID, Sequence) repeat check when seq > 1.
-			dupSeq := seq - 1
-			if dupSeq == 0 {
-				dupSeq = 1
-			}
 			cmd = model.UserCommand{
-				ClientID:  cID,
-				Sequence:  dupSeq,
+				ClientID:  cmdCID,
+				Sequence:  seq,
 				Mutations: []model.Mutation{model.NewPutMutation([]byte("B"), model.EncodeInt64(450))},
 			}
 		default:
-			tcmd, _ := model.NewTransferCommand(cID, seq, []byte("B"), []byte("A"), 25, cfg.Limits)
+			tcmd, _ := model.NewTransferCommand(cmdCID, seq, []byte("B"), []byte("A"), 25, cfg.Limits)
 			cmd = tcmd
 		}
 		raw, _ := model.EncodeUserCommand(cmd, cfg.Limits)

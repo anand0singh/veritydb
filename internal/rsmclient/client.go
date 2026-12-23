@@ -21,6 +21,7 @@ import (
 
 	"veritydb/internal/config"
 	"veritydb/internal/model"
+	"veritydb/internal/session"
 	"veritydb/internal/txncodec"
 	"veritydb/pkg/protocol"
 )
@@ -80,7 +81,9 @@ type StatusResponse struct {
 type TxnAttemptOutcome struct {
 	Endpoint        string
 	HTTPStatus      int
+	SemanticsEpoch  int
 	Classification  protocol.TxnClassification // TERMINAL | NOT_ADMITTED | UNKNOWN
+	Decision        string                     // ACCEPTED_NEW | ACCEPTED_REPLAY | IDENTITY_REFUSED
 	AttemptID       string
 	ClientID        string
 	Sequence        uint64
@@ -89,6 +92,8 @@ type TxnAttemptOutcome struct {
 	NodeID          string
 	Incarnation     uint64
 	Result          *protocol.ReplicatedTxnResultDTO
+	CanonicalResult []byte // verified 90-byte VDBRES01 bytes for ACCEPTED_NEW / ACCEPTED_REPLAY
+	Refusal         *protocol.IdentityRefusalDTO
 	Error           *protocol.ErrorEnvelope
 	RetryWarning    string
 	MalformedServer bool
@@ -382,7 +387,7 @@ func (c *Client) SubmitCanonicalBytesOnce(ctx context.Context, endpoint string, 
 			ClientID:        cidStr,
 			Sequence:        uint64(cmd.Sequence),
 			CommandSHA256:   sumHex,
-			RetryWarning:    "Phase 07 does not deduplicate retries; do not silently resubmit after UNKNOWN.",
+			RetryWarning:    "Outcome unknown for this attempt; retry strictly with the exact same client_id, sequence, and canonical command bytes.",
 			MalformedServer: malformed,
 			Error:           &env,
 			RawErr:          cause,
@@ -429,6 +434,10 @@ func (c *Client) SubmitCanonicalBytesOnce(ctx context.Context, endpoint string, 
 		return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome,
 			fmt.Sprintf("unexpected protocol_version %d in response", parsed.ProtocolVersion), true, nil)
 	}
+	if parsed.SemanticsEpoch != 0 && parsed.SemanticsEpoch != protocol.SemanticsEpoch8 {
+		return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome,
+			fmt.Sprintf("unsupported semantics_epoch %d in response (expected %d)", parsed.SemanticsEpoch, protocol.SemanticsEpoch8), true, nil)
+	}
 	if c.expectedCluster != "" && parsed.ClusterID != c.expectedCluster {
 		return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome,
 			fmt.Sprintf("mismatched cluster_id %q (expected %q)", parsed.ClusterID, c.expectedCluster), true, nil)
@@ -447,37 +456,125 @@ func (c *Client) SubmitCanonicalBytesOnce(ctx context.Context, endpoint string, 
 
 	switch parsed.Classification {
 	case protocol.TxnTerminal:
-		if resp.StatusCode != http.StatusOK || parsed.Result == nil || parsed.Error != nil {
+		if resp.StatusCode != http.StatusOK || parsed.Error != nil {
 			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "inconsistent TERMINAL response envelope", true, nil)
 		}
 		if parsed.ClientID != cidStr || parsed.Sequence == nil || uint64(*parsed.Sequence) != uint64(cmd.Sequence) || parsed.CommandSHA256 != sumHex {
 			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL identity or command digest mismatch", true, nil)
 		}
-		if !parsed.Result.Code.IsValid() || uint64(parsed.Result.OutcomeVersion) == 0 || uint64(parsed.Result.CarryingEntryIndex) == 0 || uint64(parsed.Result.EntryTerm) == 0 {
-			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response missing valid code/version/index", true, nil)
+		if parsed.SemanticsEpoch != protocol.SemanticsEpoch8 {
+			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response missing semantics_epoch 8", true, nil)
 		}
-		if uint64(parsed.Result.OutcomeVersion) != uint64(parsed.Result.CarryingEntryIndex) || parsed.Result.Authority != "replicated_raft_rsm" {
-			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response authority or outcome/index mismatch", true, nil)
-		}
-		wantStatus := "ok"
-		if parsed.Result.Code != model.ResultOK {
-			wantStatus = "rejected"
-		}
-		if parsed.Result.Status != wantStatus {
-			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response status contradicts business code", true, nil)
-		}
-		return TxnAttemptOutcome{
-			Endpoint:       base,
-			HTTPStatus:     resp.StatusCode,
-			Classification: protocol.TxnTerminal,
-			AttemptID:      attemptID,
-			ClientID:       cidStr,
-			Sequence:       uint64(cmd.Sequence),
-			CommandSHA256:  sumHex,
-			ClusterID:      parsed.ClusterID,
-			NodeID:         parsed.NodeID,
-			Incarnation:    uint64(parsed.Incarnation),
-			Result:         parsed.Result,
+
+		switch parsed.Decision {
+		case session.DecisionIdentityRefused:
+			if parsed.Result != nil || parsed.Refusal == nil {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "IDENTITY_REFUSED must carry refusal and no accepted result", true, nil)
+			}
+			if parsed.Refusal.Authority != "replicated_raft_rsm" || uint64(parsed.Refusal.CarryingEntryIndex) == 0 || uint64(parsed.Refusal.EntryTerm) == 0 {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "IDENTITY_REFUSED missing authority/carrying index/term", true, nil)
+			}
+			switch parsed.Refusal.Code {
+			case model.ErrRequestIDConflict:
+				if parsed.Refusal.ExpectedSequence != nil {
+					return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "REQUEST_ID_CONFLICT must not include expected_sequence", true, nil)
+				}
+			case model.ErrSequenceGap:
+				if parsed.Refusal.ExpectedSequence != nil && uint64(*parsed.Refusal.ExpectedSequence) == 0 {
+					return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "SEQUENCE_GAP expected_sequence cannot be zero", true, nil)
+				}
+			default:
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, fmt.Sprintf("unknown IDENTITY_REFUSED code %q", parsed.Refusal.Code), true, nil)
+			}
+			return TxnAttemptOutcome{
+				Endpoint:       base,
+				HTTPStatus:     resp.StatusCode,
+				SemanticsEpoch: parsed.SemanticsEpoch,
+				Classification: protocol.TxnTerminal,
+				Decision:       session.DecisionIdentityRefused,
+				AttemptID:      attemptID,
+				ClientID:       cidStr,
+				Sequence:       uint64(cmd.Sequence),
+				CommandSHA256:  sumHex,
+				ClusterID:      parsed.ClusterID,
+				NodeID:         parsed.NodeID,
+				Incarnation:    uint64(parsed.Incarnation),
+				Refusal:        parsed.Refusal,
+			}
+
+		case session.DecisionAcceptedNew, session.DecisionAcceptedReplay:
+			if parsed.Result == nil || parsed.Refusal != nil {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "accepted TERMINAL response must carry result and no refusal", true, nil)
+			}
+			origVer := uint64(parsed.Result.OutcomeVersion)
+			carryIdx := uint64(parsed.Result.CarryingEntryIndex)
+			if !parsed.Result.Code.IsValid() || origVer == 0 || carryIdx == 0 || uint64(parsed.Result.EntryTerm) == 0 {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response missing valid code/version/index", true, nil)
+			}
+			if parsed.Result.Authority != "replicated_raft_rsm" {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response unexpected authority", true, nil)
+			}
+			if parsed.Decision == session.DecisionAcceptedNew && origVer != carryIdx {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "ACCEPTED_NEW outcome_version must equal carrying_entry_index", true, nil)
+			}
+			if parsed.Decision == session.DecisionAcceptedReplay && origVer >= carryIdx {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "ACCEPTED_REPLAY outcome_version must be strictly less than carrying_entry_index", true, nil)
+			}
+			wantStatus := "ok"
+			if parsed.Result.Code != model.ResultOK {
+				wantStatus = "rejected"
+			}
+			if parsed.Result.Status != wantStatus {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "TERMINAL response status contradicts business code", true, nil)
+			}
+			if parsed.Result.CanonicalResultB64 == "" {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "accepted TERMINAL response missing canonical_result_b64", true, nil)
+			}
+			resBytes, derr := txncodec.DecodeCanonicalBase64("canonical_result_b64", parsed.Result.CanonicalResultB64, session.AcceptedResultSize, "result")
+			if derr != nil || len(resBytes) != session.AcceptedResultSize {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "invalid canonical_result_b64 encoding or length", true, derr)
+			}
+			decRes, derr := session.DecodeAcceptedResult(resBytes)
+			if derr != nil {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "invalid VDBRES01 accepted result: "+derr.Error(), true, derr)
+			}
+			fp := model.Fingerprint(sum)
+			if verr := decRes.ValidateAgainstCommand(cmd, fp); verr != nil {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "VDBRES01 disagrees with submitted command: "+verr.Error(), true, verr)
+			}
+			if decRes.OriginalVersion != origVer || decRes.Code != parsed.Result.Code ||
+				decRes.HasFailure != parsed.Result.HasFailure || decRes.EffectiveChanges != parsed.Result.EffectiveChanges {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "VDBRES01 disagrees with JSON result summary fields", true, nil)
+			}
+			if decRes.HasFailure {
+				if parsed.Result.Failure == nil ||
+					string(decRes.FailureSection) != parsed.Result.Failure.Section ||
+					decRes.FailureIndex != parsed.Result.Failure.Index ||
+					string(decRes.FailureReason) != parsed.Result.Failure.Reason {
+					return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "VDBRES01 failure coordinates disagree with JSON result", true, nil)
+				}
+			} else if parsed.Result.Failure != nil {
+				return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, "OK VDBRES01 cannot carry JSON failure detail", true, nil)
+			}
+			return TxnAttemptOutcome{
+				Endpoint:        base,
+				HTTPStatus:      resp.StatusCode,
+				SemanticsEpoch:  parsed.SemanticsEpoch,
+				Classification:  protocol.TxnTerminal,
+				Decision:        parsed.Decision,
+				AttemptID:       attemptID,
+				ClientID:        cidStr,
+				Sequence:        uint64(cmd.Sequence),
+				CommandSHA256:   sumHex,
+				ClusterID:       parsed.ClusterID,
+				NodeID:          parsed.NodeID,
+				Incarnation:     uint64(parsed.Incarnation),
+				Result:          parsed.Result,
+				CanonicalResult: bytes.Clone(resBytes),
+			}
+
+		default:
+			return makeUnknown(resp.StatusCode, model.ErrUnknownOutcome, fmt.Sprintf("missing or unsupported TERMINAL decision %q", parsed.Decision), true, nil)
 		}
 
 	case protocol.TxnNotAdmitted:

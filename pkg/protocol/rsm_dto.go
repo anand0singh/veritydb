@@ -65,6 +65,17 @@ type ReplicatedTxnRequest struct {
 	Mutations       []StrictTxnMutationJSON  `json:"mutations,omitempty"`
 }
 
+// IdentityRefusalDTO describes an ordered, non-accepted deterministic session refusal
+// (REQUEST_ID_CONFLICT or SEQUENCE_GAP). It never carries an accepted VDBRES01 result
+// or original_version, and never discloses another payload's outcome.
+type IdentityRefusalDTO struct {
+	Authority          string          `json:"authority"`
+	Code               model.ErrorCode `json:"code"`
+	CarryingEntryIndex Uint64String    `json:"carrying_entry_index"`
+	EntryTerm          Uint64String    `json:"entry_term"`
+	ExpectedSequence   *Uint64String   `json:"expected_sequence,omitempty"`
+}
+
 // ReplicatedTxnResultDTO exposes deterministic committed+applied business outcomes in Phase 07+.
 type ReplicatedTxnResultDTO struct {
 	Authority          string                   `json:"authority"`
@@ -77,12 +88,15 @@ type ReplicatedTxnResultDTO struct {
 	Failure            *FailureDetailDTO        `json:"failure,omitempty"`
 	EffectiveChanges   int                      `json:"effective_changes"`
 	NotDeduplicated    bool                     `json:"not_deduplicated"`
+	CanonicalResultB64 string                   `json:"canonical_result_b64,omitempty"`
 }
 
 // ReplicatedTxnResponse is the structured response returned by POST /v1/transactions.
 type ReplicatedTxnResponse struct {
 	ProtocolVersion           int                     `json:"protocol_version"`
+	SemanticsEpoch            int                     `json:"semantics_epoch,omitempty"`
 	Classification            TxnClassification       `json:"classification"`
+	Decision                  string                  `json:"decision,omitempty"` // ACCEPTED_NEW | ACCEPTED_REPLAY | IDENTITY_REFUSED
 	ClusterID                 string                  `json:"cluster_id"`
 	NodeID                    string                  `json:"node_id"`
 	Incarnation               Uint64String            `json:"incarnation"`
@@ -97,6 +111,7 @@ type ReplicatedTxnResponse struct {
 	AttemptedIndexIsNotCommit bool                    `json:"attempted_index_is_not_commit,omitempty"`
 	RetryWarning              string                  `json:"retry_warning,omitempty"`
 	Result                    *ReplicatedTxnResultDTO `json:"result,omitempty"`
+	Refusal                   *IdentityRefusalDTO     `json:"refusal,omitempty"`
 	Error                     *ErrorEnvelope          `json:"error,omitempty"`
 }
 

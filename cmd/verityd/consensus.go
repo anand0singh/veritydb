@@ -81,29 +81,67 @@ func resolveConsensusFlags(sub string, args []string, stdout, stderr io.Writer, 
 }
 
 func runConsensusInit(args []string, stdout, stderr io.Writer) int {
-	cfg, nodeID, dir, jsonOut, _, exitCode := resolveConsensusFlags("init", args, stdout, stderr, false)
-	if exitCode != 0 {
-		return exitCode
+	fs := flag.NewFlagSet("consensus init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", "", "path to cluster JSON configuration")
+	nodeIDFlag := fs.String("node", "", "local static node_id")
+	dataDir := fs.String("data-dir", "", "consensus data directory (defaults to configured member data_dir)")
+	semanticsEpoch := fs.Uint("semantics-epoch", uint(raftstore.AppSemanticsEpoch8), "application semantics epoch (8 for Phase 08, 0 for legacy consensus-only fixture)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
+	if *configPath == "" || *nodeIDFlag == "" {
+		return writeError(stderr, *jsonOut, 2, model.NewError(
+			model.ErrInvalidConfig, model.CategoryConfig, "flags",
+			"--config and --node are required"))
+	}
+	if *semanticsEpoch != 0 && *semanticsEpoch != uint(raftstore.AppSemanticsEpoch8) {
+		return writeError(stderr, *jsonOut, 2, model.FormatCodedError(
+			model.ErrUnsupportedVersion, model.CategoryCompatibility, "semantics_epoch",
+			"unsupported --semantics-epoch %d (supported: 8, or 0 for legacy consensus-only fixture)", *semanticsEpoch))
+	}
+	cfg, err := config.LoadFile(*configPath)
+	if err != nil {
+		return writeError(stderr, *jsonOut, 1, err)
+	}
+	m, ok := cfg.MemberByNodeID(*nodeIDFlag)
+	if !ok {
+		return writeError(stderr, *jsonOut, 1, model.FormatCodedError(
+			model.ErrInvalidConfig, model.CategoryConfig, "node",
+			"unknown local node_id %q in static cluster membership", *nodeIDFlag))
+	}
+	dir := *dataDir
+	if dir == "" {
+		dir = m.DataDir
+	}
+	nodeID := *nodeIDFlag
 	st, err := raftstore.Init(dir, cfg, nodeID, raftstore.Options{})
 	if err != nil {
-		return writeError(stderr, jsonOut, 1, err)
+		return writeError(stderr, *jsonOut, 1, err)
+	}
+	if *semanticsEpoch == uint(raftstore.AppSemanticsEpoch8) {
+		if err := st.WriteAppSemanticsMarker(raftstore.AppSemanticsEpoch8); err != nil {
+			_ = st.Close()
+			return writeError(stderr, *jsonOut, 1, err)
+		}
 	}
 	idDig := st.IdentityDigest()
 	vDig := st.VoterSetDigest()
 	gen := st.Generation()
 	hs := st.HardState()
 	if cerr := st.Close(); cerr != nil {
-		return writeError(stderr, jsonOut, 1, cerr)
+		return writeError(stderr, *jsonOut, 1, cerr)
 	}
 
-	if jsonOut {
+	if *jsonOut {
 		_ = json.NewEncoder(stdout).Encode(map[string]any{
 			"status":              "initialized",
 			"protocol_version":    protocol.PhaseIdentifier,
 			"cluster_id":          cfg.ClusterID.String(),
 			"node_id":             nodeID,
 			"data_dir":            dir,
+			"semantics_epoch":     *semanticsEpoch,
 			"selected_generation": protocol.Uint64String(gen),
 			"current_term":        protocol.Uint64String(hs.CurrentTerm),
 			"identity_digest":     hex.EncodeToString(idDig[:]),
@@ -111,8 +149,8 @@ func runConsensusInit(args []string, stdout, stderr io.Writer) int {
 		})
 		return 0
 	}
-	fmt.Fprintf(stdout, "initialized consensus directory %s for node %s (cluster=%s gen=%d id_digest=%s)\n",
-		dir, nodeID, cfg.ClusterID.String(), gen, hex.EncodeToString(idDig[:8]))
+	fmt.Fprintf(stdout, "initialized consensus directory %s for node %s (cluster=%s epoch=%d gen=%d id_digest=%s)\n",
+		dir, nodeID, cfg.ClusterID.String(), *semanticsEpoch, gen, hex.EncodeToString(idDig[:8]))
 	return 0
 }
 

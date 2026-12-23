@@ -639,7 +639,7 @@ func TestP07INT01RealThreeProcessTransferAndLeaderKill(t *testing.T) {
 	c2()
 	ackTS := time.Now()
 	if resXfer1.Classification != protocol.TxnTerminal || resXfer1.Result == nil || resXfer1.Result.Code != model.ResultOK ||
-		!resXfer1.Result.NotDeduplicated || resXfer1.Result.EffectiveChanges != 2 ||
+		resXfer1.Result.NotDeduplicated || resXfer1.Result.EffectiveChanges != 2 ||
 		resXfer1.CommandSHA256 != hex.EncodeToString(xfer1SHA[:]) {
 		t.Fatalf("125 transfer failed/mismatched: %+v", resXfer1)
 	}
@@ -1017,12 +1017,13 @@ func TestP07INT03RealProcessPartitionNoQuorumAndMinorityRead(t *testing.T) {
 	h.startFixRSMNode(otherFollower)
 	h.healAll()
 	newLeader := h.waitReadyLeader("", 8*time.Second)
-	cHeal := model.UserCommand{ClientID: cid, Sequence: 5, Mutations: []model.Mutation{model.NewPutMutation([]byte("healed"), []byte("yes"))}}
+	// Use a fresh independent client ID for the post-heal availability probe (never reuse after UNKNOWN seq 4).
+	cHeal := model.UserCommand{ClientID: model.ClientID{0x73, 0x05}, Sequence: 1, Mutations: []model.Mutation{model.NewPutMutation([]byte("healed"), []byte("yes"))}}
 	cHealB, _ := model.EncodeUserCommand(cHeal, h.baseCfg.Limits)
 	ctx5, k5 := context.WithTimeout(context.Background(), 5*time.Second)
 	rHeal := h.cl.SubmitCanonicalBytesOnce(ctx5, newLeader.Endpoint, cHeal, cHealB, "healed-ok", false)
 	k5()
-	if rHeal.Classification != protocol.TxnTerminal || rHeal.Result.Code != model.ResultOK {
+	if rHeal.Classification != protocol.TxnTerminal || rHeal.Result == nil || rHeal.Result.Code != model.ResultOK {
 		t.Fatalf("recovered quorum write failed: %+v", rHeal)
 	}
 }
@@ -1105,8 +1106,9 @@ func TestP07INT04CompetingTransfersAnd05DuplicateDemo(t *testing.T) {
 		}
 	})
 
-	// P07-INT-05: Separate disposable cluster explicitly demonstrating non-deduplication boundary before Phase 08.
-	t.Run("P07_INT_05_separate_disposable_duplicate_limitation", func(t *testing.T) {
+	// P08-RTY-09 (explicitly replacing Phase 07's P07_INT_05_separate_disposable_duplicate_limitation):
+	// Under Phase 08 semantics, repeated identical (ClientID, Sequence) MUST deduplicate and return ACCEPTED_REPLAY!
+	t.Run("P08_RTY_09_positive_replay_deduplication", func(t *testing.T) {
 		h := newRSMClusterHarness(t, false, 45, 220, 380)
 		h.startAllServe()
 		leader := h.waitReadyLeader("", 8*time.Second)
@@ -1124,17 +1126,25 @@ func TestP07INT04CompetingTransfersAnd05DuplicateDemo(t *testing.T) {
 		_ = h.cl.SubmitCanonicalBytesOnce(ctx0, leader.Endpoint, seed, seedB, "dup-seed", false)
 		c0()
 
-		// Deliberately submit IDENTICAL canonical transfer bytes (ClientID + Sequence=2) twice!
 		dupCmd, _ := model.NewTransferCommand(cid, 2, []byte("A"), []byte("B"), 100, h.baseCfg.Limits)
 		dupBytes, _ := model.EncodeUserCommand(dupCmd, h.baseCfg.Limits)
-		for i := 1; i <= 2; i++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			r := h.cl.SubmitCanonicalBytesOnce(ctx, leader.Endpoint, dupCmd, dupBytes, fmt.Sprintf("dup-sub-%d", i), false)
-			cancel()
-			if r.Classification != protocol.TxnTerminal || r.Result == nil || r.Result.Code != model.ResultOK || !r.Result.NotDeduplicated {
-				t.Fatalf("duplicate submission #%d unexpected: %+v", i, r)
-			}
+
+		ctx1, c1 := context.WithTimeout(context.Background(), 5*time.Second)
+		r1 := h.cl.SubmitCanonicalBytesOnce(ctx1, leader.Endpoint, dupCmd, dupBytes, "dup-sub-1", false)
+		c1()
+		if r1.Classification != protocol.TxnTerminal || r1.Decision != "ACCEPTED_NEW" || r1.Result == nil || r1.Result.Code != model.ResultOK || r1.Result.NotDeduplicated {
+			t.Fatalf("first submission unexpected: %+v", r1)
 		}
+
+		ctx2, c2 := context.WithTimeout(context.Background(), 5*time.Second)
+		r2 := h.cl.SubmitCanonicalBytesOnce(ctx2, leader.Endpoint, dupCmd, dupBytes, "dup-sub-2", false)
+		c2()
+		if r2.Classification != protocol.TxnTerminal || r2.Decision != "ACCEPTED_REPLAY" || r2.Result == nil || r2.Result.Code != model.ResultOK || r2.Result.NotDeduplicated ||
+			r2.Result.OutcomeVersion != r1.Result.OutcomeVersion || uint64(r2.Result.CarryingEntryIndex) <= uint64(r1.Result.OutcomeVersion) ||
+			!bytes.Equal(r2.CanonicalResult, r1.CanonicalResult) {
+			t.Fatalf("duplicate replay submission unexpected: r1=%+v r2=%+v", r1, r2)
+		}
+
 		rLoc, _, err := h.cl.ReadOnce(context.Background(), leader.Endpoint, protocol.ReadModeLOCAL, nil, [][]byte{[]byte("A"), []byte("B")})
 		if err != nil {
 			t.Fatal(err)
@@ -1143,8 +1153,8 @@ func TestP07INT04CompetingTransfersAnd05DuplicateDemo(t *testing.T) {
 		rawB, _ := base64.StdEncoding.DecodeString(*rLoc.Items[1].ValueB64)
 		vA, _ := model.DecodeInt64(rawA)
 		vB, _ := model.DecodeInt64(rawB)
-		if vA != 800 || vB != 200 {
-			t.Fatalf("P07-INT-05 expected A=800, B=200 after intentional un-deduped duplicate, got A=%d B=%d", vA, vB)
+		if vA != 900 || vB != 100 {
+			t.Fatalf("P08-RTY-09 expected A=900, B=100 after deduplicated replay, got A=%d B=%d", vA, vB)
 		}
 	})
 }

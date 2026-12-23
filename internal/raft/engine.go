@@ -1150,9 +1150,39 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 		return eff, invErr
 	}
 	if e.cfg.ResolveWaitersOnApply && ack.Outcome.HasResult {
-		if entry.Kind == wire.EntryKindNoop || !ack.Outcome.Code.IsValid() || ack.Outcome.OutcomeVersion != ack.Index {
+		badOutcome := false
+		if entry.Kind == wire.EntryKindNoop {
+			badOutcome = true
+		} else {
+			switch ack.Outcome.SessionDecision {
+			case "":
+				// Legacy Phase 07 completion format (no session decision discriminator).
+				if !ack.Outcome.Code.IsValid() || ack.Outcome.OutcomeVersion != ack.Index {
+					badOutcome = true
+				}
+			case "ACCEPTED_NEW":
+				if !ack.Outcome.Code.IsValid() || ack.Outcome.OutcomeVersion != ack.Index || len(ack.Outcome.CanonicalResult) == 0 {
+					badOutcome = true
+				}
+			case "ACCEPTED_REPLAY":
+				if !ack.Outcome.Code.IsValid() || ack.Outcome.OutcomeVersion == 0 || ack.Outcome.OutcomeVersion >= ack.Index || len(ack.Outcome.CanonicalResult) == 0 {
+					badOutcome = true
+				}
+			case "IDENTITY_REFUSED":
+				if ack.Outcome.OutcomeVersion != 0 || len(ack.Outcome.CanonicalResult) != 0 {
+					badOutcome = true
+				}
+				if ack.Outcome.RefusalCode != model.ErrRequestIDConflict && ack.Outcome.RefusalCode != model.ErrSequenceGap {
+					badOutcome = true
+				}
+			default:
+				badOutcome = true
+			}
+		}
+		if badOutcome {
 			invErr := model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "consumer.outcome",
-				"incoherent completion metadata for index %d kind=%s", ack.Index, entry.Kind.String())
+				"incoherent completion metadata for index %d kind=%s decision=%q outcome_ver=%d",
+				ack.Index, entry.Kind.String(), ack.Outcome.SessionDecision, ack.Outcome.OutcomeVersion)
 			e.consumerFailed = true
 			e.localReadReady = false
 			e.emitDiag(&eff, now, DiagStorageUnhealthy, ack.Term, ack.Index, "", "", invErr.Error())

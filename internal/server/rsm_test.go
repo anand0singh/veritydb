@@ -69,6 +69,10 @@ func startRSMServerCluster(
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := st.WriteAppSemanticsMarker(raftstore.AppSemanticsEpoch8); err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
 		_ = st.Close()
 	}
 
@@ -164,8 +168,9 @@ func TestP07API01Through08ReplicatedHTTPRoutesReadsStatusAndBudget(t *testing.T)
 	// Leader accepts init batch via structured JSON envelope cleanly -> HTTP 200 TERMINAL OK.
 	canonInit, _ := model.EncodeUserCommand(initCmd, cfg.Limits)
 	initOut := cl.SubmitCanonicalBytesOnce(context.Background(), eps[leaderIdx], initCmd, canonInit, "att-init", true)
-	if initOut.Classification != protocol.TxnTerminal || initOut.Result == nil || initOut.Result.Code != model.ResultOK ||
-		!initOut.Result.NotDeduplicated || initOut.Result.OutcomeVersion != initOut.Result.CarryingEntryIndex {
+	// Phase 08 clusters deduplicate retries (NotDeduplicated == false) and return Decision == ACCEPTED_NEW.
+	if initOut.Classification != protocol.TxnTerminal || initOut.Decision != "ACCEPTED_NEW" || initOut.Result == nil || initOut.Result.Code != model.ResultOK ||
+		initOut.Result.NotDeduplicated || initOut.Result.OutcomeVersion != initOut.Result.CarryingEntryIndex {
 		t.Fatalf("leader init failed: %+v", initOut)
 	}
 	verInit := uint64(initOut.Result.OutcomeVersion)

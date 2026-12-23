@@ -410,7 +410,22 @@ func TestP07SEM02Through10PureSemanticsOwnershipAndExtremes(t *testing.T) {
 			used += 10 + vlen
 			idx++
 		}
-		maxCmd := model.UserCommand{ClientID: cid, Sequence: 2, Mutations: muts}
+		// Under Phase 08 strict contiguous sessions, an unknown client starts at Sequence 1.
+		gapCmd := model.UserCommand{ClientID: cid, Sequence: 2, Mutations: muts}
+		gapBytes, err := model.EncodeUserCommand(gapCmd, lim)
+		if err != nil {
+			t.Fatalf("EncodeUserCommand gap check: %v", err)
+		}
+		smGap, _ := statemachine.NewMachine(statemachine.Options{Incarnation: 1})
+		gapComp, err := smGap.ApplyCommitted(statemachine.CommitDelivery{
+			Incarnation: 1, Index: 1, Term: 1, Kind: wire.EntryKindUserTxn,
+			Payload: gapBytes, PayloadSHA256: sha256.Sum256(gapBytes), CommitWatermark: 1,
+		})
+		if err != nil || gapComp.SessionDecision != "IDENTITY_REFUSED" || gapComp.RefusalCode != model.ErrSequenceGap || gapComp.ExpectedSequence != 1 {
+			t.Fatalf("expected IDENTITY_REFUSED ERR_SEQUENCE_GAP expected=1 for unknown client seq=2, got %+v err=%v", gapComp, err)
+		}
+
+		maxCmd := model.UserCommand{ClientID: cid, Sequence: 1, Mutations: muts}
 		maxBytes, err := model.EncodeUserCommand(maxCmd, lim)
 		if err != nil {
 			t.Fatalf("EncodeUserCommand at exact limit: %v", err)

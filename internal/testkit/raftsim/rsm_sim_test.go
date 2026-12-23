@@ -84,7 +84,7 @@ func encodeTestTxn(t *testing.T, cfg config.ClusterConfig, seq uint64, muts ...m
 
 func encodeTestTransfer(t *testing.T, cfg config.ClusterConfig, seq uint64, src, dst string, amt int64) []byte {
 	t.Helper()
-	cmd, err := model.NewTransferCommand(model.ClientID{0x55, 0x08}, model.Sequence(seq), []byte(src), []byte(dst), amt, cfg.Limits)
+	cmd, err := model.NewTransferCommand(model.ClientID{0x55, 0x07}, model.Sequence(seq), []byte(src), []byte(dst), amt, cfg.Limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestP07ACK05ReplacedIndexAndRECRecoveryBranches(t *testing.T) {
 
 		// B wins term 2 and commits noop@2 + cmdB@3 over {B, C}.
 		simElectReadyLeader(t, sim, B)
-		cmdB := encodeTestTxn(t, cfg, 2, model.NewPutMutation([]byte("k"), []byte("from-B")))
+		cmdB := encodeTestTxn(t, cfg, 1, model.NewPutMutation([]byte("k"), []byte("from-B")))
 		wB, err := sim.ProposeClient(B, "att-B", cmdB, false)
 		if err != nil {
 			t.Fatal(err)

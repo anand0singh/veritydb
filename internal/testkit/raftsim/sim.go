@@ -54,16 +54,17 @@ func (r *detRandReader) Read(p []byte) (int, error) {
 
 // SimConfig configures bounded simulation timeouts and batch parameters.
 type SimConfig struct {
-	Seed               uint64
-	ElectionMinTicks   uint64
-	ElectionMaxTicks   uint64
-	HeartbeatTicks     uint64
-	RetryTicks         uint64
-	MaxEntriesPerBatch int
-	AllowNoConsumer    bool
-	EnableRSM          bool
-	RSMLimits          model.Limits
-	RSMSampleKeys      [][]byte
+	Seed                    uint64
+	ElectionMinTicks        uint64
+	ElectionMaxTicks        uint64
+	HeartbeatTicks          uint64
+	RetryTicks              uint64
+	MaxEntriesPerBatch      int
+	AllowNoConsumer         bool
+	EnableRSM               bool
+	UsePhase08SessionOracle bool
+	RSMLimits               model.Limits
+	RSMSampleKeys           [][]byte
 }
 
 // LinkFaultPolicy models directional asynchronous network delays, drops, duplicates, and partitions.

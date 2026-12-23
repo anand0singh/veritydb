@@ -4,6 +4,8 @@
 package raft
 
 import (
+	"bytes"
+
 	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/raftstore"
@@ -113,13 +115,18 @@ type AppliedFailureDetail struct {
 }
 
 // AppliedTxnOutcome carries deterministic execution metadata from the applied root back to owner waiters.
+// Raft treats session decisions and canonical result bytes strictly opaquely without learning user policy.
 type AppliedTxnOutcome struct {
 	HasResult        bool
+	SessionDecision  string // "" (legacy), "ACCEPTED_NEW", "ACCEPTED_REPLAY", or "IDENTITY_REFUSED"
 	Code             model.BusinessResultCode
 	OutcomeVersion   uint64
 	HasFailure       bool
 	Failure          *AppliedFailureDetail
 	EffectiveChanges int
+	CanonicalResult  []byte          // owned copy of canonical accepted outcome bytes (90-byte VDBRES01)
+	RefusalCode      model.ErrorCode // ERR_REQUEST_ID_CONFLICT or ERR_SEQUENCE_GAP for IDENTITY_REFUSED
+	ExpectedSequence uint64          // populated only for ERR_SEQUENCE_GAP
 }
 
 // Clone returns an isolated deep copy of AppliedTxnOutcome.
@@ -128,6 +135,9 @@ func (o AppliedTxnOutcome) Clone() AppliedTxnOutcome {
 	if o.Failure != nil {
 		cp := *o.Failure
 		out.Failure = &cp
+	}
+	if o.CanonicalResult != nil {
+		out.CanonicalResult = bytes.Clone(o.CanonicalResult)
 	}
 	return out
 }

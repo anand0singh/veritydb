@@ -171,9 +171,14 @@ func execOneClientTxn(endpoint string, cmd model.UserCommand, attemptID string, 
 	} else {
 		switch out.Classification {
 		case protocol.TxnTerminal:
-			fmt.Fprintf(stdout, "TERMINAL code=%s outcome_version=%d carrying_index=%d term=%d changes=%d not_deduplicated=%v\n",
-				out.Result.Code, uint64(out.Result.OutcomeVersion), uint64(out.Result.CarryingEntryIndex), uint64(out.Result.EntryTerm),
-				out.Result.EffectiveChanges, out.Result.NotDeduplicated)
+			if out.Decision == "IDENTITY_REFUSED" && out.Refusal != nil {
+				fmt.Fprintf(stdout, "TERMINAL decision=IDENTITY_REFUSED code=%s carrying_index=%d term=%d\n",
+					out.Refusal.Code, uint64(out.Refusal.CarryingEntryIndex), uint64(out.Refusal.EntryTerm))
+			} else if out.Result != nil {
+				fmt.Fprintf(stdout, "TERMINAL decision=%s code=%s outcome_version=%d carrying_index=%d term=%d changes=%d\n",
+					out.Decision, out.Result.Code, uint64(out.Result.OutcomeVersion), uint64(out.Result.CarryingEntryIndex), uint64(out.Result.EntryTerm),
+					out.Result.EffectiveChanges)
+			}
 		case protocol.TxnNotAdmitted:
 			fmt.Fprintf(stderr, "NOT_ADMITTED (%s): %s\n", out.Error.Code, out.Error.Message)
 		default:
@@ -183,10 +188,16 @@ func execOneClientTxn(endpoint string, cmd model.UserCommand, attemptID string, 
 	}
 
 	if out.Classification == protocol.TxnTerminal {
-		if out.Result.Code == model.ResultOK {
+		if out.Decision == "IDENTITY_REFUSED" {
+			return 4
+		}
+		if out.Result != nil && out.Result.Code == model.ResultOK {
 			return 0
 		}
 		return 3
+	}
+	if out.Classification == protocol.TxnUnknown {
+		return 5
 	}
 	return 1
 }

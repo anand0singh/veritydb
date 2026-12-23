@@ -551,3 +551,50 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P07-REC-01** .. **P07-REC-10** | Namespace isolation, uncommitted suffix, old-term counterexample, crash cuts, corrupt fail-closed, fencing (`P07-REC-01` .. `P07-REC-10`: P07-REC-01, P07-REC-02, P07-REC-03, P07-REC-04, P07-REC-05, P07-REC-06, P07-REC-07, P07-REC-08, P07-REC-09, P07-REC-10) | `TestP07REC02_03_08_10EarlierTermRestartAndIncarnationFencing`, `TestP07REC01Namespaces04FollowerCrash06CommitKill07PublishKill09Corrupt` |
 | **P07-API-01** .. **P07-API-10** | Strict envelope grammar, LOCAL/HISTORICAL reads, budgets, isolated stale local, status, rollback, client (`P07-API-01` .. `P07-API-10`: P07-API-01, P07-API-02, P07-API-03, P07-API-04, P07-API-05, P07-API-06, P07-API-07, P07-API-08, P07-API-09, P07-API-10) | `TestP07API01StrictIngressEnvelopeGrammarAndWorstCaseBound`, `FuzzDecodeClientTxnEnvelope`, `TestP07API01Through08ReplicatedHTTPRoutesReadsStatusAndBudget`, `TestP07API03Max256x64KiBReadWithin24MiBAndTightBudgetRefusal`, `TestP07API09ACK10OneAttemptClientSecurityAndMalformedResponses`, `TestP07API10FatalApplicationFaultHaltsServingAndSurvivesQuorum`, `TestP07API06Through08PortRollbackShutdownAndFutureSurfaces` |
 | **P07-INT-01** .. **P07-INT-10** | Real 3-proc transfer+kill, 10 failover trials, partitions, competing txns, duplicate demo, fuzz/sim/negative controls, leaks, benchmarks, manifest (`P07-INT-01` .. `P07-INT-10`: P07-INT-01, P07-INT-02, P07-INT-03, P07-INT-04, P07-INT-05, P07-INT-06, P07-INT-07, P07-INT-08, P07-INT-09, P07-INT-10) | `TestP07INT01RealThreeProcessTransferAndLeaderKill`, `TestP07INT02FailoverRecoveryTrials`, `TestP07INT03RealProcessPartitionNoQuorumAndMinorityRead`, `TestP07INT04CompetingTransfersAnd05DuplicateDemo`, `TestP07INT03AsymmetricLinksAnd06GeneratedRSMSchedules`, `TestP07INT07CheckerNegativeControlsAndPositiveValidTraces`, `TestP07INT08ConcurrencyBoundsAndLeakCheck`, `scripts/phase07/main.go` |
+
+---
+
+## 7. Phase 08 Active Requirements & Invariants (`SESSION-01`, `INV-P08-01`..`30`, `P08-*`)
+
+| Req ID | Statement / Title | Primary Verification |
+|---|---|---|
+| **SESSION-01** | Original result persistence and retry-safe logical execution | `TestP08INT01AckedTransferKillLeaderRetrySuccessor`, `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay`, `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08STA02AcceptedResultGoldenBytesAndRejections` |
+| **INV-P08-01** | Only structurally valid canonical user commands enter normal admission | `TestP08STA01CanonicalFingerprintAndP08STA06_07_08CombinedExport`, `TestP07API01StrictIngressEnvelopeGrammarAndWorstCaseBound` |
+| **INV-P08-02** | Client ID and positive uint64 sequence identify a logical operation | `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08STA01CanonicalFingerprintAndP08STA06_07_08CombinedExport` |
+| **INV-P08-03** | Fingerprint bound to exact canonical payload and logical identity | `TestP08STA01CanonicalFingerprintAndP08STA06_07_08CombinedExport` |
+| **INV-P08-04** | Unknown client accepts only seq 1; known accepts checked next sequence | `TestP08SEMNormativeSequenceAndEdgeCases` |
+| **INV-P08-05** | Accepted records form a contiguous retained prefix per client | `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08STA01CanonicalFingerprintAndP08STA06_07_08CombinedExport` |
+| **INV-P08-06** | Each accepted sequence has exactly one immutable original result and version | `TestP08STA02AcceptedResultGoldenBytesAndRejections`, `TestP08INT01AckedTransferKillLeaderRetrySuccessor` |
+| **INV-P08-07** | Matching replay cannot call evaluator or create key mutations at carrying index | `TestP08STA03_04AtomicCombinedPublicationAndPinnedImmutability`, `TestP08INT01AckedTransferKillLeaderRetrySuccessor` |
+| **INV-P08-08** | Conflicting payload cannot expose or replace original record or mutate data | `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader` |
+| **INV-P08-09** | Gap cannot create session record, advance last, or mutate data | `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader` |
+| **INV-P08-10** | Business rejection is accepted and retained; replay never reevaluates it | `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay`, `TestP08SEMNormativeSequenceAndEdgeCases` |
+| **INV-P08-11** | Missing accepted record is fatal, never a new request | `TestP08SEMNormativeSequenceAndEdgeCases`, `TestP08STA03_04AtomicCombinedPublicationAndPinnedImmutability` |
+| **INV-P08-12** | Sequence and index arithmetic never wraps; exhausted identity refuses new sequence | `TestP08SEM09CheckedSequenceExhaustion`, `TestP08CLI01_02FileCodecAllStatesAndClusterBinding` |
+| **INV-P08-13** | Each authorized nonfatal committed entry advances exactly one applied boundary | `TestP08STA03_04AtomicCombinedPublicationAndPinnedImmutability` |
+| **INV-P08-14** | User histories, session state, and boundary publish atomically in one root | `TestP08STA03_04AtomicCombinedPublicationAndPinnedImmutability` |
+| **INV-P08-15** | Public buffers and later updates cannot mutate retained bytes or pinned roots | `TestP08STA03_04AtomicCombinedPublicationAndPinnedImmutability` |
+| **INV-P08-16** | No uncommitted suffix influences published root or cached results | `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader` |
+| **INV-P08-17** | Every terminal network response requires carrying-entry commit and application | `TestP08INT08OracleAgreementAndAll8NegativeControls`, `TestP08INT01AckedTransferKillLeaderRetrySuccessor` |
+| **INV-P08-18** | Original outcome version is distinct from duplicate carrying index | `TestP08INT01AckedTransferKillLeaderRetrySuccessor`, `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader` |
+| **INV-P08-19** | No unfenced local/follower cache hit serves a fresh network retry result | `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader`, `TestP08INT08OracleAgreementAndAll8NegativeControls` |
+| **INV-P08-20** | Raft log is sole distributed recovery authority; client file is not consensus evidence | `TestP08INT01AckedTransferKillLeaderRetrySuccessor`, `TestP08CLI01_02FileCodecAllStatesAndClusterBinding` |
+| **INV-P08-21** | Compatible committed-prefix replay reconstructs identical combined state and bytes | `TestP08SIM01And06SessionDedupAcrossPartitionsCrashesAndOldLeader`, `TestP08INT08OracleAgreementAndAll8NegativeControls` |
+| **INV-P08-22** | Combined canonical state digest `VDBSTA08` includes retained sessions at cutoff | `TestP08STA01CanonicalFingerprintAndP08STA06_07_08CombinedExport`, `FuzzDecodeCombinedExport` |
+| **INV-P08-23** | No hidden TTL, eviction, retirement, prefix deletion, or automatic rotation | `TestP08INT01AckedTransferKillLeaderRetrySuccessor`, `TestP08CLI03_05_08_09LifecycleLockingOrphanAndBusinessRejection` |
+| **INV-P08-24** | Incompatible legacy replay semantics and cluster mismatch fail closed before service | `TestP08RTY07LegacyPhase07DirectoryRefused`, `TestP08RTY08ClusterDigestAndAppSemanticsMarker` |
+| **INV-P08-25** | Durable pending identity and exact payload precede any client transmission | `TestP08CLI04_06_10AtomicFailureMatrix`, `TestP08INT08OracleAgreementAndAll8NegativeControls` |
+| **INV-P08-26** | Unknown, refusal, and not-admitted attempts never advance durable client sequence | `TestP08RTY01_02_03_04RetryControllerSemantics` |
+| **INV-P08-27** | Accepted result durably saved before next sequence; restart recovers unconsumed result | `TestP08CLI03_05_08_09LifecycleLockingOrphanAndBusinessRejection`, `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay` |
+| **INV-P08-28** | Stable exclusive client-file ownership and atomic replacement prevent torn progression | `TestP08CLI03_05_08_09LifecycleLockingOrphanAndBusinessRejection`, `TestP08CLI04_06_10AtomicFailureMatrix`, `FuzzDecodeClientSessionFile` |
+| **INV-P08-29** | Cancellation stops new attempts but cannot undo admitted server commands | `TestP08RTY01_02_03_04RetryControllerSemantics`, `TestP07ACK0609CancellationOverloadAndWaiterCleanup` |
+| **INV-P08-30** | Response validation and retry budget never turn uncertain evidence into progression | `TestP08RTY01_02_03_04RetryControllerSemantics`, `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay` |
+| **P08-INT-01** | Real 3-process transfer, kill leader, retry successor | `TestP08INT01AckedTransferKillLeaderRetrySuccessor` |
+| **P08-INT-02** | Measure actual recovery availability (10 real trials) | `TestP08INT02RecoveryAvailabilityTrials` |
+| **P08-INT-03** | Response discarded and client restarted | `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay` |
+| **P08-INT-04** | Rejected operation response lost, state later changes | `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay` |
+| **P08-INT-08** | Independent oracle and 8 negative controls | `TestP08INT08OracleAgreementAndAll8NegativeControls` |
+| **P08-RTY-07** | Application epoch legacy refusal | `TestP08RTY07LegacyPhase07DirectoryRefused` |
+| **P08-RTY-08** | Marker and identity validation | `TestP08RTY08ClusterDigestAndAppSemanticsMarker` |
+| **P08-RTY-09** | Positive replay deduplication replacing Phase 07 limitation test | `TestP07INT04CompetingTransfersAnd05DuplicateDemo` |
+| **P08-INT-10** | Final Phase 08 release-gate audit | `scripts/phase08/main.go`, `TestRequirementsRegistryConsistency` |

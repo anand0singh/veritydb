@@ -69,6 +69,7 @@ type VerificationReport struct {
 	RecoveryReport
 	IdentityDigestHex string `json:"identity_digest_hex"`
 	VoterSetDigestHex string `json:"voter_set_digest_hex"`
+	SemanticsEpoch    uint16 `json:"semantics_epoch,omitempty"`
 	Valid             bool   `json:"valid"`
 	Error             string `json:"error,omitempty"`
 }
@@ -291,6 +292,14 @@ func Verify(dir string, cfg config.ClusterConfig, localNodeID string, opts Optio
 	if st != nil {
 		ver.IdentityDigestHex = fmt.Sprintf("%x", st.identityDigest)
 		ver.VoterSetDigestHex = fmt.Sprintf("%x", st.voterDigest)
+		if m, found, mErr := st.InspectAppSemanticsMarker(); mErr != nil {
+			_ = st.Close()
+			ver.Error = mErr.Error()
+			ver.Valid = false
+			return ver, mErr
+		} else if found {
+			ver.SemanticsEpoch = m.Epoch
+		}
 		_ = st.Close()
 	}
 	if err != nil {
@@ -356,6 +365,8 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 			hasHardState = true
 		case n == ManifestFileName:
 			hasManifest = true
+		case n == AppSemanticsFileName:
+			// Optional Phase 08+ application semantics marker validated explicitly by server/verify.
 		case strings.Contains(n, ".tmp"):
 			rep.LeftoverTempFileSeen = true
 		default:

@@ -48,10 +48,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runLocal(args[1:], stdout, stderr)
 	case "client":
 		return runClient(args[1:], stdout, stderr)
+	case "session":
+		return runSession(args[1:], stdout, stderr)
 	case "init-session", "txn", "put", "get", "get-many", "delete", "add", "transfer", "status", "resume":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityctl %q is not implemented in %s (durable sessions and full SDK routing belong to Phases 08-12; use `verityctl client` for Phase 07 one-attempt ops)", args[0], protocol.PhaseIdentifier))
+			"verityctl %q is not implemented in %s (full SDK routing belongs to Phase 12; use `verityctl session` or `verityctl client`)", args[0], protocol.PhaseIdentifier))
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -85,6 +87,12 @@ Supported commands:
   client txn --endpoint <url> --file <json-path> [--attempt-id ID] [--structured] [--json]
   client transfer --endpoint <url> --client-id HEX --seq N --src KEY --dst KEY --amount N [--json]
   client read --endpoint <url> --mode <LOCAL|HISTORICAL> [--version N] (--key S | --key-b64 B)... [--json]
+  session init --dir <path> --config <path> [--json]
+  session status --dir <path> --config <path> [--json]
+  session begin --dir <path> --config <path> (--file <json> | --src K --dst K --amount N) [--resume] [--json]
+  session resume --dir <path> --config <path> [--endpoints u1,u2,...] [--total-timeout-ms N] [--attempt-timeout-ms N] [--max-attempts N] [--json]
+  session result --dir <path> --config <path> [--json]
+  session ack-result --dir <path> --config <path> [--seq N] [--result-sha256 HEX] [--json]
 
 Unsupported distributed SDK / durable session commands (exit 1 with ERR_NOT_IMPLEMENTED):
   init-session, txn, put, get, get-many, delete, add, transfer, status, resume`)
@@ -161,9 +169,14 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"client txn (one-attempt, non-retrying)",
 			"client transfer (one-attempt, non-retrying)",
 			"client read (LOCAL | HISTORICAL)",
+			"session init",
+			"session status",
+			"session begin",
+			"session resume (bounded retry-safe)",
+			"session result (local saved outcome)",
+			"session ack-result (explicit receipt)",
 		},
 		UnsupportedCapabilities: []string{
-			"durable-session-dedup-and-exactly-once-retry (Phase 08; local and replicated client_id+sequence NOT deduplicated)",
 			"linearizable-read-barriers (Phase 09)",
 			"recovery-snapshots-and-compaction (Phase 10-11)",
 			"client-sdk-and-cluster-launcher (Phase 12)",

@@ -224,11 +224,12 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 	}
 	joinedSup := strings.Join(caps.SupportedCommands, ",")
 	if !strings.Contains(joinedSup, "local init") || !strings.Contains(joinedSup, "local verify") ||
-		!strings.Contains(joinedSup, "local txn") || !strings.Contains(joinedSup, "local upgrade") {
-		t.Fatalf("capabilities missing local commands: %+v", caps.SupportedCommands)
+		!strings.Contains(joinedSup, "local txn") || !strings.Contains(joinedSup, "local upgrade") ||
+		!strings.Contains(joinedSup, "session init") || !strings.Contains(joinedSup, "session resume") {
+		t.Fatalf("capabilities missing local/session commands: %+v", caps.SupportedCommands)
 	}
 	joinedUnsup := strings.Join(caps.UnsupportedCapabilities, ",")
-	if !strings.Contains(joinedUnsup, "linearizable-read-barriers") || !strings.Contains(joinedUnsup, "durable-session-dedup") {
+	if !strings.Contains(joinedUnsup, "linearizable-read-barriers") || !strings.Contains(joinedUnsup, "recovery-snapshots-and-compaction") {
 		t.Fatalf("capabilities missing unsupported disclosures: %+v", caps.UnsupportedCapabilities)
 	}
 
