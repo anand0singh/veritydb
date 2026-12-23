@@ -44,7 +44,8 @@ func BenchmarkP08SessionNewVsReplay(b *testing.B) {
 
 	b.Run("replay_boundary_only", func(b *testing.B) {
 		b.ReportAllocs()
-		idx := uint64(3)
+		st, _ := sm.Snapshot()
+		idx := st.Boundary + 1
 		for i := 0; i < b.N; i++ {
 			comp, err := sm.ApplyCommitted(statemachine.CommitDelivery{
 				Incarnation: 1, Index: idx, Term: 1, Kind: wire.EntryKindUserTxn,
