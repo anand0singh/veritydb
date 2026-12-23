@@ -866,7 +866,15 @@ func (e *Engine) resolveWaitersOnCommitLocked(eff *Effects) {
 }
 
 func (e *Engine) sendAppendToPeersLocked(now uint64, forceHeartbeat bool, eff *Effects) {
-	for _, id := range e.remotePeers {
+	n := len(e.remotePeers)
+	if n == 0 {
+		return
+	}
+	// Rotate starting peer index deterministically so caught-up peers cannot starve
+	// lagging/retry-due peers when outbound RPC concurrency is tight (e.g. MaxOutboundRPCs=1).
+	start := int(now % uint64(n))
+	for off := 0; off < n; off++ {
+		id := e.remotePeers[(start+off)%n]
 		p := e.peers[id]
 		if p.inflight || p.contradicted {
 			continue
