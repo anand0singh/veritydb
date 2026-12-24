@@ -20,7 +20,9 @@ import (
 	"veritydb/internal/raftstore"
 	"veritydb/internal/readsvc"
 	"veritydb/internal/session"
+	"veritydb/internal/snapshot"
 	"veritydb/internal/statemachine"
+	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 	"veritydb/pkg/protocol"
@@ -43,41 +45,47 @@ type ResponseHooks struct {
 
 // ConsensusOptions configures either consensus-only mode (Phase 06) or full replicated-rsm mode (Phase 07).
 type ConsensusOptions struct {
-	DataDir                string
-	FS                     fsutil.FS
-	PeerListener           net.Listener
-	ClientListener         net.Listener
-	DialContext            func(ctx context.Context, network, addr string) (net.Conn, error)
-	Logger                 *slog.Logger
-	Incarnation            uint64
-	Consumer               raft.CommitConsumer
-	ConsumerMode           string
-	EnableStateMachine     bool
-	StateMachineHooks      *statemachine.TestHooks
-	ResponseHooks          *ResponseHooks
-	ReadServiceHooks       *readsvc.ServiceHooks
-	MaxEntriesPerBatch     int
-	MaxRetainedEntries     int
-	MaxRetainedBytes       int64
-	MaxPendingWaiters      int
-	MaxPendingBarriers     int
-	MaxReadWorkers         int
-	MaxProposalQueueBytes  int
-	ClientMaxHandlers      int
-	ClientMaxConnections   int
-	ClientWaitTimeout      time.Duration
-	ClientWriteTimeout     time.Duration
-	MaxReadResponseBytes   int
-	MaxReadConcurrency     int
-	MaxReadResponseBudget  int64
-	ReadDefaultTimeout     time.Duration
-	ReadMaxTimeout         time.Duration
-	ElectionMinMS          uint64
-	ElectionMaxMS          uint64
-	HeartbeatMS            uint64
-	RetryMS                uint64
-	EventSink              func(raft.DiagEvent)
-	OnResponseWriteAttempt func(ev ResponseWriteEvent)
+	DataDir                      string
+	FS                           fsutil.FS
+	PeerListener                 net.Listener
+	ClientListener               net.Listener
+	DialContext                  func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logger                       *slog.Logger
+	Incarnation                  uint64
+	Consumer                     raft.CommitConsumer
+	ConsumerMode                 string
+	EnableStateMachine           bool
+	StateMachineHooks            *statemachine.TestHooks
+	ResponseHooks                *ResponseHooks
+	ReadServiceHooks             *readsvc.ServiceHooks
+	MaxEntriesPerBatch           int
+	MaxRetainedEntries           int
+	MaxRetainedBytes             int64
+	MaxPendingWaiters            int
+	MaxPendingBarriers           int
+	MaxReadWorkers               int
+	MaxProposalQueueBytes        int
+	ClientMaxHandlers            int
+	ClientMaxConnections         int
+	ClientWaitTimeout            time.Duration
+	ClientWriteTimeout           time.Duration
+	MaxReadResponseBytes         int
+	MaxReadConcurrency           int
+	MaxReadResponseBudget        int64
+	ReadDefaultTimeout           time.Duration
+	ReadMaxTimeout               time.Duration
+	ElectionMinMS                uint64
+	ElectionMaxMS                uint64
+	HeartbeatMS                  uint64
+	RetryMS                      uint64
+	EventSink                    func(raft.DiagEvent)
+	OnResponseWriteAttempt       func(ev ResponseWriteEvent)
+	MaxImageBytes                uint64
+	StagingQuotaBytes            uint64
+	MaxDecodedRootBytes          uint64
+	SnapshotChunkBytes           int
+	BeforeSnapshotManifestRename func()
+	BeforeSnapshotPublish        func()
 }
 
 // ResponseWriteEvent instruments client response writes without exposing user payload values.
@@ -267,6 +275,47 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 			return nil, serr
 		}
 		cr.sm = sm
+		// If reopening from an installed nonzero base snapshot, decode, validate, and
+		// publish the exact base root BEFORE starting the Raft Node or listeners.
+		if base := st.BasePos(); base.Index > 0 {
+			sel := st.SelectedSnapshot()
+			if !sel.HasSnapshot() || sel.Index != base.Index || sel.Term != base.Term {
+				_ = st.Close()
+				drainCancel()
+				return nil, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "snapshot.base",
+					"nonzero log base (%d,%d) missing matching selected snapshot (%+v)", base.Index, base.Term, sel)
+			}
+			rc, _, oerr := st.OpenSelectedSnapshot()
+			if oerr != nil {
+				_ = st.Close()
+				drainCancel()
+				return nil, oerr
+			}
+			wantIdx := sel.Index
+			wantTerm := sel.Term
+			wantSHA := sel.SHA256
+			dec, derr := snapshot.DecodeAndBuild(rc, snapshot.DecodeOptions{
+				ExpectedClusterID:      cfg.ClusterID[:],
+				ExpectedVoterSetDigest: st.VoterSetDigest(),
+				ExpectedWireSHA256:     &wantSHA,
+				ExpectedBoundary:       &wantIdx,
+				ExpectedTerm:           &wantTerm,
+				MaxImageBytes:          opts.MaxImageBytes,
+				MaxDecodedRootBytes:    opts.MaxDecodedRootBytes,
+				Limits:                 cfg.Limits,
+			})
+			_ = rc.Close()
+			if derr != nil {
+				_ = st.Close()
+				drainCancel()
+				return nil, derr
+			}
+			if rerr := sm.ResetToSnapshot(dec.Root, dec.Sessions, base.Index, base.Term); rerr != nil {
+				_ = st.Close()
+				drainCancel()
+				return nil, rerr
+			}
+		}
 
 		maxHandlers := opts.ClientMaxHandlers
 		if maxHandlers <= 0 {
@@ -365,25 +414,49 @@ func (c *ConsensusRuntime) Start() error {
 		}
 	}
 
+	var snapProvider func() (*mvcc.Root, *session.Table, uint64, error)
+	var onSnapInstalled func(root *mvcc.Root, sessions *session.Table, index, term uint64) error
+	if c.opts.EnableStateMachine && c.sm != nil {
+		snapProvider = func() (*mvcc.Root, *session.Table, uint64, error) {
+			pub, serr := c.sm.Snapshot()
+			if serr != nil {
+				return nil, nil, 0, serr
+			}
+			return pub.Root, pub.Sessions, pub.Boundary, nil
+		}
+		onSnapInstalled = func(root *mvcc.Root, sessions *session.Table, index, term uint64) error {
+			return c.sm.ResetToSnapshot(root, sessions, index, term)
+		}
+	}
+
 	node, err := raft.NewNode(raft.NodeConfig{
-		Cluster:                  c.cfg,
-		LocalNodeID:              c.nodeID,
-		Incarnation:              c.opts.Incarnation,
-		Store:                    c.store,
-		Caller:                   c.rt.PeerClient(),
-		Consumer:                 cons,
-		ConsumerMode:             consMode,
-		ResolveWaitersOnApply:    resolveOnApply,
-		RequireLeaderNoopApplied: reqLeaderNoop,
-		MaxPendingWaiters:        maxWaiters,
-		MaxPendingBarriers:       c.opts.MaxPendingBarriers,
-		MaxProposalQueueBytes:    maxPropBytes,
-		MaxEntriesPerBatch:       c.opts.MaxEntriesPerBatch,
-		ElectionMinMS:            c.opts.ElectionMinMS,
-		ElectionMaxMS:            c.opts.ElectionMaxMS,
-		HeartbeatMS:              c.opts.HeartbeatMS,
-		RetryMS:                  c.opts.RetryMS,
-		EventSink:                c.opts.EventSink,
+		Cluster:                      c.cfg,
+		LocalNodeID:                  c.nodeID,
+		Incarnation:                  c.opts.Incarnation,
+		Store:                        c.store,
+		Caller:                       c.rt.PeerClient(),
+		Consumer:                     cons,
+		ConsumerMode:                 consMode,
+		ResolveWaitersOnApply:        resolveOnApply,
+		RequireLeaderNoopApplied:     reqLeaderNoop,
+		MaxPendingWaiters:            maxWaiters,
+		MaxPendingBarriers:           c.opts.MaxPendingBarriers,
+		MaxProposalQueueBytes:        maxPropBytes,
+		MaxEntriesPerBatch:           c.opts.MaxEntriesPerBatch,
+		ElectionMinMS:                c.opts.ElectionMinMS,
+		ElectionMaxMS:                c.opts.ElectionMaxMS,
+		HeartbeatMS:                  c.opts.HeartbeatMS,
+		RetryMS:                      c.opts.RetryMS,
+		EventSink:                    c.opts.EventSink,
+		ClusterID:                    c.cfg.ClusterID[:],
+		MaxImageBytes:                c.opts.MaxImageBytes,
+		StagingQuotaBytes:            c.opts.StagingQuotaBytes,
+		MaxDecodedRootBytes:          c.opts.MaxDecodedRootBytes,
+		SnapshotChunkBytes:           c.opts.SnapshotChunkBytes,
+		SnapshotProvider:             snapProvider,
+		OnSnapshotInstalled:          onSnapInstalled,
+		BeforeSnapshotManifestRename: c.opts.BeforeSnapshotManifestRename,
+		BeforeSnapshotPublish:        c.opts.BeforeSnapshotPublish,
 		OnAppliedBoundary: func(inc, boundary uint64) {
 			if n := c.notifier.Load(); n != nil {
 				n.Advance(inc, boundary)
@@ -536,13 +609,14 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			"reads-linearizable-v2",
 			"reads-at-version-v2",
 			"reads-local-v2",
+			"recovery-snapshots-vdbsnp01-v1",
+			"install-snapshot-v1",
 			"health-live",
 			"health-transport-ready",
 			"health-ready-local-eligibility",
 			"status",
 		}
 		st.UnsupportedCapabilities = []string{
-			"install-snapshot (Phase 10)",
 			"log-compaction (Phase 11)",
 			"cluster-launcher-and-session-sdk (Phase 12)",
 		}
@@ -562,7 +636,6 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		st.UnsupportedCapabilities = []string{
 			"transactions (Phase 07 - use verityd serve)",
 			"replicated-state-machine (Phase 07 - use verityd serve)",
-			"install-snapshot (Phase 10)",
 			"log-compaction (Phase 11)",
 		}
 	}
@@ -648,6 +721,9 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		LeaderGen:                 protocol.Uint64String(engSt.LeaderGen),
 		ElectionGen:               protocol.Uint64String(engSt.ElectionGen),
 		PendingWaiters:            engSt.PendingWaiters,
+		SnapshotGeneration:        protocol.Uint64String(engSt.SnapshotGeneration),
+		SnapshotIndex:             protocol.Uint64String(engSt.SnapshotIndex),
+		SnapshotTerm:              protocol.Uint64String(engSt.SnapshotTerm),
 		Peers:                     peers,
 	}
 	return st

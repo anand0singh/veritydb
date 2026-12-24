@@ -1,4 +1,4 @@
-.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes
+.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-phase-10 verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes verify-snapshot-processes
 
 build:
 	go build ./cmd/verityd ./cmd/verityctl ./cmd/veritycluster
@@ -72,3 +72,9 @@ verify-phase-09:
 
 verify-read-processes:
 	go test -v -count=1 ./tests -run TestP09
+
+verify-phase-10:
+	go run ./scripts/phase10 --mode all
+
+verify-snapshot-processes:
+	go test -v -count=1 ./tests -run TestP10INT

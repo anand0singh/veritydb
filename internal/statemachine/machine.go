@@ -835,6 +835,40 @@ func (m *Machine) ReplaceSessionTableForTest(tbl *session.Table) {
 	m.state.Store(&next)
 }
 
+// ResetToSnapshot atomically replaces the published combined root with a pre-validated
+// immutable snapshot pair (root, sessions) at exact boundary (boundary, appliedTerm).
+// Callers must quiesce owner-authorized CommitDelivery before calling ResetToSnapshot.
+func (m *Machine) ResetToSnapshot(root *mvcc.Root, sessions *session.Table, boundary, appliedTerm uint64) error {
+	if root == nil {
+		return model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.reset", "nil snapshot root")
+	}
+	if root.Version() != boundary {
+		return model.FormatCodedError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.reset",
+			"snapshot root version %d != boundary %d", root.Version(), boundary)
+	}
+	if (boundary == 0) != (appliedTerm == 0) {
+		return model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "statemachine.reset",
+			"snapshot boundary and appliedTerm must both be zero or both positive")
+	}
+	if sessions == nil {
+		sessions = session.NewTable()
+	}
+	if ferr := m.FatalErr(); ferr != nil {
+		return ferr
+	}
+
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	next := &PublishedState{
+		Root:        root,
+		Sessions:    sessions,
+		Boundary:    boundary,
+		AppliedTerm: appliedTerm,
+	}
+	m.state.Store(next)
+	return nil
+}
+
 func (m *Machine) appendTranscript(rec TranscriptRecord, term uint64, evalInvoked bool) {
 	m.trMu.Lock()
 	defer m.trMu.Unlock()

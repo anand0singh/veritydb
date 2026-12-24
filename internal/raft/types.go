@@ -5,6 +5,7 @@ package raft
 
 import (
 	"bytes"
+	"io"
 
 	"veritydb/internal/config"
 	"veritydb/internal/model"
@@ -38,6 +39,15 @@ type ConsensusStore interface {
 	AppendEntries(entries []wire.LogEntry) error
 	ReplaceSuffix(conflictIndex uint64, entries []wire.LogEntry) error
 	Healthy() error
+}
+
+// SnapshotStore is an optional extension implemented by *raftstore.Store for Phase 10
+// recovery snapshot selection, reading, and atomic manifest/log pair installation.
+type SnapshotStore interface {
+	SelectedSnapshot() raftstore.SnapshotMeta
+	Dir() string
+	OpenSelectedSnapshot() (io.ReadCloser, raftstore.SnapshotMeta, error)
+	InstallSnapshotPair(snap raftstore.SnapshotMeta, knownCommit uint64, beforeManifestRename func()) (retainedSuffix int, discardedSuffix int, err error)
 }
 
 // EngineConfig configures deterministic consensus behavior and resource caps.
@@ -146,6 +156,7 @@ func (o AppliedTxnOutcome) Clone() AppliedTxnOutcome {
 // CommitAck carries the consumer execution completion envelope verified by the owner before advancing consumedIndex.
 type CommitAck struct {
 	Incarnation    uint64
+	ApplyGen       uint64
 	Generation     uint64
 	Index          uint64
 	Term           uint64
@@ -205,6 +216,7 @@ type BarrierWaiterResolution struct {
 // Payload is an owned deep copy (nil for EntryKindNoop).
 type CommitRecord struct {
 	Incarnation     uint64
+	ApplyGen        uint64
 	Index           uint64
 	Term            uint64
 	Kind            wire.EntryKind
@@ -250,6 +262,9 @@ const (
 	DiagReadBarrierAdmitted   DiagEventKind = "read_barrier_admitted"
 	DiagReadBarrierAuthorized DiagEventKind = "read_barrier_authorized"
 	DiagReadBarrierCanceled   DiagEventKind = "read_barrier_canceled"
+	DiagSnapshotCaptured      DiagEventKind = "snapshot_captured"
+	DiagSnapshotInstalled     DiagEventKind = "snapshot_installed"
+	DiagSnapshotRejected      DiagEventKind = "snapshot_rejected"
 )
 
 // DiagEvent captures bounded structural metadata (never raw command secrets or balances).
@@ -314,4 +329,8 @@ type EngineStatus struct {
 	ConsumerFailed            bool         `json:"consumer_failed,omitempty"`
 	EventSeq                  uint64       `json:"event_seq"`
 	ObservedAt                uint64       `json:"observed_at"`
+	ApplyGen                  uint64       `json:"apply_gen,omitempty"`
+	SnapshotGeneration        uint64       `json:"snapshot_generation,omitempty"`
+	SnapshotIndex             uint64       `json:"snapshot_index,omitempty"`
+	SnapshotTerm              uint64       `json:"snapshot_term,omitempty"`
 }

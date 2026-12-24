@@ -635,3 +635,19 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P09-INT-07** | Complete cluster restart and reestablished strong reads | `TestP09INT06And07_KillLeaderRetryFullRestartAndBarrierReplay` |
 | **P09-INT-09** | Read and write recovery measurements (10 trials) | `TestP09INT09_ReadAndWriteRecoveryTrials` |
 | **P09-INT-10** | Final Phase 09 release-gate audit | `scripts/phase09/main.go`, `TestRequirementsRegistryConsistency` |
+| **SNAP-01** | Snapshot replay equivalence (`VDBSNP01` / `VDBSTA08`) | `TestP10RPL01_02_03_04_05_ThreePathReplayEquivalence`, `TestP10IMG02_03_04_05_ExactCutoffRoundTripAndCrossSection`, `TestP10INT01_MultiChunkSnapshotInstallAndNoCompaction` |
+| **SNAP-02** | Safe snapshot installation (`VDBRMF02` / `InstallSnapshot`) | `TestP10DUR_InstallSnapshotPairSuffixAndRetainedFiles`, `TestP10INS_BaseAwareEngineVoteAppendAndConflict`, `TestP10INT03_KillBeforePublishAndPostInstallRestart` |
+| **P10-INV-01** | Canonical `VDBSNP01` format and exact genesis size | `TestP10IMG01_GenesisExactOffsetsAndRoundTrip`, `FuzzDecodeSnapshot` |
+| **P10-INV-02** | Exact-cutoff `VDBSTA08` round-trip and cross-section consistency | `TestP10IMG02_03_04_05_ExactCutoffRoundTripAndCrossSection` |
+| **P10-INV-03** | Three-path replay equivalence across snapshot and suffix | `TestP10RPL01_02_03_04_05_ThreePathReplayEquivalence` |
+| **P10-INV-04** | Atomic `VDBRMF02` dual selection and `VDBRMF01` compatibility | `TestP10DUR_ManifestV2ExactFormatAndValidation`, `TestP10DUR_LocalCheckpointPreservesLogAndUpgradesManifest` |
+| **P10-INV-05** | Local checkpoint preserves `BaseIndex=0` and full log | `TestP10DUR_LocalCheckpointPreservesLogAndUpgradesManifest`, `TestP10DUR_CaptureLocalCheckpointRoundTrip` |
+| **P10-INV-06** | `InstallSnapshotPair` preserves suffix, hard state, and old files | `TestP10DUR_InstallSnapshotPairSuffixAndRetainedFiles` |
+| **P10-INV-07** | Bounded contiguous staging with exact duplicate verification | `TestP10XFR_StagingContiguousDuplicatesAndRejection` |
+| **P10-INV-08** | Base-aware Raft voting, append, and compacted conflict hints | `TestP10INS_BaseAwareEngineVoteAppendAndConflict` |
+| **P10-INV-09** | `ReceiptStaged` never advances `matchIndex` and `applyGen` fences stale acks | `TestP10XFR_ReceiptStagedNeverAdvancesMatchAndApplyGenFence` |
+| **P10-INT-01** | Multi-chunk transfer, idempotent re-send, and no compaction | `TestP10INT01_MultiChunkSnapshotInstallAndNoCompaction` |
+| **P10-INT-03** | Kill after `VDBRMF02` rename before root publication and restart | `TestP10INT03_KillBeforePublishAndPostInstallRestart` |
+| **P10-INT-06** | Mixed checkpoints full cluster restart convergence | `TestP10INT06_MixedCheckpointsFullRestart` |
+| **P10-INT-09** | Ten recovery trials from checkpointed cluster | `TestP10INT09_TenRecoveryTrials` |
+| **P10-INT-10** | Final Phase 10 release-gate audit | `scripts/phase10/main.go`, `TestRequirementsRegistryConsistency` |

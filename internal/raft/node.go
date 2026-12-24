@@ -14,6 +14,9 @@ import (
 	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/raftstore"
+	"veritydb/internal/session"
+	"veritydb/internal/snapshot"
+	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 )
@@ -30,31 +33,40 @@ const (
 
 // NodeConfig configures a single-owner concurrent Raft Node runtime.
 type NodeConfig struct {
-	Cluster                  config.ClusterConfig
-	LocalNodeID              string
-	Incarnation              uint64
-	Store                    *raftstore.Store
-	Caller                   transport.PeerCaller
-	Consumer                 CommitConsumer
-	ConsumerMode             string
-	AllowNoConsumer          bool
-	ResolveWaitersOnApply    bool
-	RequireLeaderNoopApplied bool
-	RandSeed                 uint64
-	ElectionMinMS            uint64
-	ElectionMaxMS            uint64
-	HeartbeatMS              uint64
-	RetryMS                  uint64
-	RPCTimeout               time.Duration
-	MaxEntriesPerBatch       int
-	MaxPendingWaiters        int
-	MaxPendingBarriers       int
-	MaxProposalQueueBytes    int
-	MaxOutboundRPCs          int
-	ControlQueueSize         int
-	ProposalQueueSize        int
-	EventSink                func(DiagEvent)
-	OnAppliedBoundary        func(incarnation, boundary uint64)
+	Cluster                      config.ClusterConfig
+	LocalNodeID                  string
+	Incarnation                  uint64
+	Store                        *raftstore.Store
+	Caller                       transport.PeerCaller
+	Consumer                     CommitConsumer
+	ConsumerMode                 string
+	AllowNoConsumer              bool
+	ResolveWaitersOnApply        bool
+	RequireLeaderNoopApplied     bool
+	RandSeed                     uint64
+	ElectionMinMS                uint64
+	ElectionMaxMS                uint64
+	HeartbeatMS                  uint64
+	RetryMS                      uint64
+	RPCTimeout                   time.Duration
+	MaxEntriesPerBatch           int
+	MaxPendingWaiters            int
+	MaxPendingBarriers           int
+	MaxProposalQueueBytes        int
+	MaxOutboundRPCs              int
+	ControlQueueSize             int
+	ProposalQueueSize            int
+	EventSink                    func(DiagEvent)
+	OnAppliedBoundary            func(incarnation, boundary uint64)
+	ClusterID                    []byte
+	MaxImageBytes                uint64
+	StagingQuotaBytes            uint64
+	MaxDecodedRootBytes          uint64
+	SnapshotChunkBytes           int
+	SnapshotProvider             func() (*mvcc.Root, *session.Table, uint64, error)
+	OnSnapshotInstalled          func(root *mvcc.Root, sessions *session.Table, index, term uint64) error
+	BeforeSnapshotManifestRename func()
+	BeforeSnapshotPublish        func()
 }
 
 type controlMsg func(o *ownerRuntime)
@@ -158,6 +170,14 @@ type Node struct {
 	ingActive   int
 	ingBytes    int
 	maxIngBytes int
+
+	snapMu       sync.Mutex
+	staging      *snapshot.StagingManager
+	consPauseMu  sync.Mutex
+	consPauseReq bool
+	consPausedCh chan struct{}
+	consResumeCh chan struct{}
+	consStopped  atomic.Bool
 }
 
 // NewNode creates and starts the single-owner Raft Node runtime and decoupled consumer loop.
@@ -266,20 +286,23 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:         cfg,
-		store:       cfg.Store,
-		caller:      cfg.Caller,
-		ident:       cfg.Caller.Identity(),
-		startAt:     startAt,
-		controlCh:   make(chan controlMsg, ctrlCap),
-		proposalCh:  make(chan *proposalReq, propCap),
-		barrierCh:   make(chan *barrierReq, maxPendingBarriers),
-		wakeCons:    make(chan struct{}, 1),
-		stopCtx:     stopCtx,
-		stopFunc:    stopCancel,
-		doneCh:      make(chan struct{}),
-		evSink:      cfg.EventSink,
-		maxIngBytes: maxIngBytes,
+		cfg:          cfg,
+		store:        cfg.Store,
+		caller:       cfg.Caller,
+		ident:        cfg.Caller.Identity(),
+		startAt:      startAt,
+		controlCh:    make(chan controlMsg, ctrlCap),
+		proposalCh:   make(chan *proposalReq, propCap),
+		barrierCh:    make(chan *barrierReq, maxPendingBarriers),
+		wakeCons:     make(chan struct{}, 1),
+		stopCtx:      stopCtx,
+		stopFunc:     stopCancel,
+		doneCh:       make(chan struct{}),
+		evSink:       cfg.EventSink,
+		maxIngBytes:  maxIngBytes,
+		staging:      snapshot.NewStagingManager(cfg.Store.Dir(), cfg.MaxImageBytes, cfg.StagingQuotaBytes),
+		consPausedCh: make(chan struct{}, 1),
+		consResumeCh: make(chan struct{}, 1),
 	}
 
 	owner := &ownerRuntime{
@@ -664,9 +687,13 @@ func (n *Node) submitControl(fn controlMsg) bool {
 }
 
 func (n *Node) runConsumer(cons CommitConsumer) {
-	defer n.wg.Done()
+	defer func() {
+		n.consStopped.Store(true)
+		n.wg.Done()
+	}()
 	rc, hasResultCons := cons.(ResultCommitConsumer)
 	for {
+		n.checkConsumerPause()
 		rec, ok := n.popNextCommitRecord()
 		if !ok {
 			select {
@@ -679,10 +706,14 @@ func (n *Node) runConsumer(cons CommitConsumer) {
 		var ack CommitAck
 		if hasResultCons {
 			ack = rc.ConsumeCommittedResult(rec, rec.CommitWatermark)
+			if ack.ApplyGen == 0 {
+				ack.ApplyGen = rec.ApplyGen
+			}
 		} else {
 			cerr := cons.ConsumeCommitted(rec)
 			ack = CommitAck{
 				Incarnation:    rec.Incarnation,
+				ApplyGen:       rec.ApplyGen,
 				Index:          rec.Index,
 				Term:           rec.Term,
 				PayloadSHA256:  rec.PayloadSHA256,
@@ -698,6 +729,86 @@ func (n *Node) runConsumer(cons CommitConsumer) {
 		if n.cfg.OnAppliedBoundary != nil {
 			n.cfg.OnAppliedBoundary(ack.Incarnation, ack.Index)
 		}
+	}
+}
+
+func (n *Node) checkConsumerPause() {
+	n.consPauseMu.Lock()
+	paused := n.consPauseReq
+	n.consPauseMu.Unlock()
+	if !paused {
+		return
+	}
+	select {
+	case n.consPausedCh <- struct{}{}:
+	default:
+	}
+	select {
+	case <-n.consResumeCh:
+	case <-n.stopCtx.Done():
+	}
+}
+
+func (n *Node) quiesceConsumer(ctx context.Context) error {
+	if n.consStopped.Load() {
+		return model.NewError(model.ErrPoisoned, model.CategoryStorage, "consumer", "consumer already halted")
+	}
+	// Drain any stale token.
+	select {
+	case <-n.consPausedCh:
+	default:
+	}
+	select {
+	case <-n.consResumeCh:
+	default:
+	}
+	n.consPauseMu.Lock()
+	n.consPauseReq = true
+	n.consPauseMu.Unlock()
+	select {
+	case n.wakeCons <- struct{}{}:
+	default:
+	}
+	for {
+		if n.consStopped.Load() {
+			n.consPauseMu.Lock()
+			n.consPauseReq = false
+			n.consPauseMu.Unlock()
+			return model.NewError(model.ErrPoisoned, model.CategoryStorage, "consumer", "consumer halted during quiesce")
+		}
+		select {
+		case <-n.consPausedCh:
+			return nil
+		case <-n.stopCtx.Done():
+			n.consPauseMu.Lock()
+			n.consPauseReq = false
+			n.consPauseMu.Unlock()
+			return context.Canceled
+		case <-ctx.Done():
+			n.consPauseMu.Lock()
+			n.consPauseReq = false
+			n.consPauseMu.Unlock()
+			select {
+			case n.consResumeCh <- struct{}{}:
+			default:
+			}
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func (n *Node) resumeConsumer() {
+	n.consPauseMu.Lock()
+	n.consPauseReq = false
+	n.consPauseMu.Unlock()
+	select {
+	case n.consResumeCh <- struct{}{}:
+	default:
+	}
+	select {
+	case n.wakeCons <- struct{}{}:
+	default:
 	}
 }
 
@@ -762,7 +873,7 @@ func (n *Node) HandlePeerRequest(ctx context.Context, req transport.InboundReque
 			Payload: wire.Payload{ProbeResp: &wire.ProbeResponse{Challenge: ch}},
 		}, nil
 	case wire.MethodInstallSnapshot:
-		return transport.OutboundReply{Status: wire.StatusUnsupportedCapability}, nil
+		return n.handleInstallSnapshot(ctx, req)
 	case wire.MethodRequestVote, wire.MethodAppendEntries:
 	default:
 		return transport.OutboundReply{Status: wire.StatusUnsupportedCapability}, nil
@@ -1179,6 +1290,9 @@ func (n *Node) Close(ctx context.Context) error {
 		go func() {
 			n.wg.Wait()
 			n.rpcWG.Wait()
+			if n.staging != nil {
+				n.staging.Abort()
+			}
 			close(n.doneCh)
 		}()
 	})

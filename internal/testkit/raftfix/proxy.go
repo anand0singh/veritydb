@@ -26,6 +26,7 @@ type LinkRelay struct {
 
 	mu               sync.Mutex
 	blocked          bool
+	blockOrdinaryRPC bool
 	suppressNextResp int
 	holdNextReq      *HoldGate
 	forwarded        atomic.Uint64
@@ -89,6 +90,14 @@ func (lr *LinkRelay) SetBlocked(blocked bool) {
 	lr.mu.Unlock()
 }
 
+// SetBlockOrdinaryRPC blocks /peer/v1/rpc frames (e.g. AppendEntries) while permitting
+// /peer/v1/snapshot-chunk frames so snapshot-install tests stay deterministic.
+func (lr *LinkRelay) SetBlockOrdinaryRPC(block bool) {
+	lr.mu.Lock()
+	lr.blockOrdinaryRPC = block
+	lr.mu.Unlock()
+}
+
 func (lr *LinkRelay) SuppressNextResponses(n int) {
 	lr.mu.Lock()
 	lr.suppressNextResp = n
@@ -105,7 +114,7 @@ func (lr *LinkRelay) HoldNextResponse() *HoldGate {
 
 func (lr *LinkRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	lr.mu.Lock()
-	blocked := lr.blocked
+	blocked := lr.blocked || (lr.blockOrdinaryRPC && r.URL.Path == "/peer/v1/rpc")
 	suppress := false
 	if !blocked && lr.suppressNextResp > 0 {
 		lr.suppressNextResp--

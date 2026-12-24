@@ -67,6 +67,9 @@ type ConsensusStatus struct {
 	LeaderGen                 protocol.Uint64String `json:"leader_gen,omitempty"`
 	ElectionGen               protocol.Uint64String `json:"election_gen,omitempty"`
 	PendingWaiters            int                   `json:"pending_waiters"`
+	SnapshotGeneration        protocol.Uint64String `json:"snapshot_generation,omitempty"`
+	SnapshotIndex             protocol.Uint64String `json:"snapshot_index,omitempty"`
+	SnapshotTerm              protocol.Uint64String `json:"snapshot_term,omitempty"`
 	Peers                     []ConsensusPeerStatus `json:"peers,omitempty"`
 }
 

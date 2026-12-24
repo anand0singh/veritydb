@@ -82,6 +82,7 @@ type Engine struct {
 	leaderHintTerm uint64
 
 	basePos                   raftstore.LogPos
+	applyGen                  uint64
 	selfMatch                 uint64
 	commitIndex               uint64
 	consumedIndex             uint64
@@ -146,15 +147,7 @@ func NewEngine(now uint64, cfg EngineConfig, store ConsensusStore) (*Engine, Eff
 	if err := store.Healthy(); err != nil {
 		return nil, Effects{}, err
 	}
-	basePos := store.LastPos()
-	if basePos.Index != 0 {
-		// selfMatch tracks store's durable LastPos index; BasePos tracks installed base (0 in Phase 06).
-	}
 	bPos := store.BasePos()
-	if bPos.Index != 0 || bPos.Term != 0 {
-		return nil, Effects{}, model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "base",
-			"nonzero log base is unsupported prior to Phase 10")
-	}
 
 	sorted := cfg.Cluster.SortedMembers()
 	var sv [config.ExpectedVoterCount]string
@@ -166,7 +159,7 @@ func NewEngine(now uint64, cfg EngineConfig, store ConsensusStore) (*Engine, Eff
 		vSet[m.NodeID] = true
 		if m.NodeID != cfg.LocalNodeID {
 			remotes = append(remotes, m.NodeID)
-			peersMap[m.NodeID] = &peerProgress{nodeID: m.NodeID, nextIndex: 1}
+			peersMap[m.NodeID] = &peerProgress{nodeID: m.NodeID, nextIndex: bPos.Index + 1}
 		}
 	}
 	sort.Strings(remotes)
@@ -182,8 +175,11 @@ func NewEngine(now uint64, cfg EngineConfig, store ConsensusStore) (*Engine, Eff
 		role:           RoleFollower,
 		healthy:        true,
 		basePos:        bPos,
+		applyGen:       1,
 		selfMatch:      store.LastPos().Index,
 		commitIndex:    bPos.Index,
+		consumedIndex:  bPos.Index,
+		localReadReady: bPos.Index > 0,
 		votesGranted:   make(map[string]bool, config.ExpectedVoterCount),
 		peers:          peersMap,
 		waiters:        make(map[uint64]pendingWaiter),
@@ -650,7 +646,17 @@ func (e *Engine) HandleAppendEntries(now uint64, srcPeer string, req wire.Append
 	}
 
 	switch plan.Action {
-	case raftstore.ReconcileFailCompactedBase, raftstore.ReconcileFailContradiction, raftstore.ReconcileFailProtectedCommit:
+	case raftstore.ReconcileFailCompactedBase:
+		// Phase 10: report compacted durable base without fabricating matchIndex.
+		return wire.AppendEntriesResponse{
+			Term:          hs.CurrentTerm,
+			Success:       false,
+			ConflictKind:  wire.ConflictCompactedBoundary,
+			ConflictIndex: e.basePos.Index,
+			ConflictTerm:  e.basePos.Term,
+		}, eff, nil
+
+	case raftstore.ReconcileFailContradiction, raftstore.ReconcileFailProtectedCommit:
 		iErr := model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "reconcile", plan.Reason)
 		e.failClosedLocked(now, "invariant failure during AppendEntries reconciliation", iErr, &eff)
 		return wire.AppendEntriesResponse{}, eff, iErr
@@ -1229,6 +1235,7 @@ func (e *Engine) PopNextCommitRecord() (CommitRecord, bool) {
 	e.consumerInflightIdx = nextIdx
 	return CommitRecord{
 		Incarnation:     e.cfg.Incarnation,
+		ApplyGen:        e.applyGen,
 		Index:           entry.Index,
 		Term:            entry.Term,
 		Kind:            entry.Kind,
@@ -1257,6 +1264,10 @@ func (e *Engine) AckCommitWithResult(now uint64, ack CommitAck) (Effects, error)
 	if ack.Incarnation != e.cfg.Incarnation {
 		return eff, model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "incarnation",
 			"stale consumer completion incarnation %d != active %d", ack.Incarnation, e.cfg.Incarnation)
+	}
+	if ack.ApplyGen != 0 && ack.ApplyGen != e.applyGen {
+		// Stale delivery fenced by a snapshot install reset; ignore without mutating consumedIndex.
+		return eff, nil
 	}
 	if e.consumerFailed {
 		return eff, model.NewError(model.ErrInvariantViolation, model.CategoryInternal, "consumer",
@@ -1508,7 +1519,7 @@ func (e *Engine) Status(now uint64) EngineStatus {
 			ConsecutiveErrs: p.consecutiveErrs,
 		})
 	}
-	return EngineStatus{
+	st := EngineStatus{
 		ClusterID:                 e.cfg.Cluster.ClusterID.String(),
 		NodeID:                    e.localID,
 		Incarnation:               e.cfg.Incarnation,
@@ -1542,7 +1553,17 @@ func (e *Engine) Status(now uint64) EngineStatus {
 		ConsumerFailed:            e.consumerFailed,
 		EventSeq:                  e.eventSeq,
 		ObservedAt:                now,
+		ApplyGen:                  e.applyGen,
 	}
+	if ss, ok := e.store.(SnapshotStore); ok {
+		sm := ss.SelectedSnapshot()
+		if sm.HasSnapshot() {
+			st.SnapshotGeneration = sm.Generation
+			st.SnapshotIndex = sm.Index
+			st.SnapshotTerm = sm.Term
+		}
+	}
+	return st
 }
 
 func bytesEqual(a, b []byte) bool {

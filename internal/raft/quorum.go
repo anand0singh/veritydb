@@ -141,9 +141,22 @@ func ComputeNextAfterConflict(
 		return fallback, false, ""
 
 	case wire.ConflictCompactedBoundary:
-		// Phase 06 operates strictly at BaseIndex=0 without snapshot installation; a compacted boundary
-		// hint from a peer is anomalous/unsupported while still checking bounds safely.
-		return fallback, true, fmt.Sprintf("unsupported compacted_boundary conflict hint (%d, term=%d) in Phase 06", resp.ConflictIndex, resp.ConflictTerm)
+		// Phase 10: follower's durable base is already ahead of prevLogIndex.
+		// Never fabricate matchIndex from a peer conflict hint.
+		if resp.ConflictIndex < baseIndex || resp.ConflictIndex < confirmedMatch {
+			return 0, true, fmt.Sprintf("compacted_boundary hint %d contradicts local base %d / confirmed match %d", resp.ConflictIndex, baseIndex, confirmedMatch)
+		}
+		cand := resp.ConflictIndex + 1
+		if resp.ConflictIndex == math.MaxUint64 || cand > lastLogIndex+1 {
+			cand = lastLogIndex + 1
+		}
+		if cand < minSafe {
+			cand = minSafe
+		}
+		if cand < attemptNext {
+			return cand, false, ""
+		}
+		return fallback, false, ""
 
 	default:
 		return fallback, false, ""

@@ -164,6 +164,12 @@ func main() {
 		OnResponseWriteAttempt: func(ev server.ResponseWriteEvent) {
 			rec.add(map[string]any{"source": "http_response", "event": ev})
 		},
+		BeforeSnapshotManifestRename: func() {
+			pauseState.maybePause("before_snap_manifest_rename", 0)
+		},
+		BeforeSnapshotPublish: func() {
+			pauseState.maybePause("before_snap_publish", 0)
+		},
 	}
 	if *rsmMode {
 		opts.EnableStateMachine = true
@@ -387,6 +393,99 @@ func handleControlReq(
 				"sha256":          digHex,
 			},
 		}
+
+	case "combined_digest":
+		if !rsmMode || cr.Machine() == nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: "combined_digest requires -rsm mode"}
+		}
+		ver := r.Version
+		if ver == 0 {
+			ver = r.Index
+		}
+		img, err := cr.ExportCombinedAt(ver)
+		if err != nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: err.Error()}
+		}
+		digHex := hex.EncodeToString(img.Summary.SHA256[:])
+		return raftfix.ControlResponse{
+			ID:     r.ID,
+			OK:     true,
+			Digest: digHex,
+			Result: map[string]any{
+				"boundary": protocol.Uint64String(ver),
+				"bytes":    len(img.RawBytes),
+				"sha256":   digHex,
+			},
+		}
+
+	case "create_checkpoint":
+		if !rsmMode || cr.Node() == nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: "create_checkpoint requires -rsm mode"}
+		}
+		timeout := 5 * time.Second
+		if r.TimeoutMS > 0 {
+			timeout = time.Duration(r.TimeoutMS) * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		meta, sum, err := cr.Node().CaptureLocalCheckpoint(ctx)
+		cancel()
+		if err != nil {
+			code, _ := model.ErrorCodeOf(err)
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Code: string(code), Error: err.Error()}
+		}
+		return raftfix.ControlResponse{
+			ID:     r.ID,
+			OK:     true,
+			Digest: hex.EncodeToString(meta.SHA256[:]),
+			Result: map[string]any{
+				"generation": protocol.Uint64String(meta.Generation),
+				"index":      protocol.Uint64String(meta.Index),
+				"term":       protocol.Uint64String(meta.Term),
+				"length":     protocol.Uint64String(meta.Length),
+				"sha256":     hex.EncodeToString(meta.SHA256[:]),
+				"sessions":   protocol.Uint64String(sum.SessionCount),
+				"accepted":   protocol.Uint64String(sum.AcceptedRecordCount),
+			},
+		}
+
+	case "send_snapshot":
+		if cr.Node() == nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: "node not ready"}
+		}
+		timeout := 10 * time.Second
+		if r.TimeoutMS > 0 {
+			timeout = time.Duration(r.TimeoutMS) * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		sres, err := cr.Node().SendSnapshotToPeer(ctx, r.TargetPeer, r.ChunkBytes)
+		cancel()
+		if err != nil {
+			code, _ := model.ErrorCodeOf(err)
+			return raftfix.ControlResponse{
+				ID:      r.ID,
+				OK:      false,
+				Code:    string(code),
+				Error:   err.Error(),
+				Outcome: sres.Receipt.String(),
+			}
+		}
+		return raftfix.ControlResponse{
+			ID:      r.ID,
+			OK:      true,
+			Outcome: sres.Receipt.String(),
+			Result: map[string]any{
+				"target_peer": sres.TargetPeer,
+				"index":       protocol.Uint64String(sres.Index),
+				"term":        protocol.Uint64String(sres.Term),
+				"total_bytes": protocol.Uint64String(sres.TotalBytes),
+				"chunks_sent": sres.ChunksSent,
+				"receipt":     sres.Receipt.String(),
+			},
+		}
+
+	case "arm_snap_pause":
+		pauseState.arm(r.Point, r.Index)
+		return raftfix.ControlResponse{ID: r.ID, OK: true}
 
 	case "diag_events":
 		return raftfix.ControlResponse{ID: r.ID, OK: true, Result: rec.snapshot()}

@@ -1575,7 +1575,8 @@ func TestP06DUR11LogicalIndexTermAndCapacityArithmetic(t *testing.T) {
 		t.Fatalf("expected compacted base failure, got plan=%+v err=%v", planCompacted, err)
 	}
 
-	// Normal Open must reject manifest claiming nonzero base index/term.
+	// Open must reject manifest claiming nonzero base term exceeding durable current_term
+	// (Phase 10 supports nonzero bases paired with a validated VDBRMF02 snapshot).
 	mfs, root := simBaseDir(t)
 	dBase := filepath.Join(root, "nonzero-base")
 	sBase, _ := raftstore.Init(dBase, cfg, "node-1", raftstore.Options{FS: mfs})
@@ -1586,9 +1587,9 @@ func TestP06DUR11LogicalIndexTermAndCapacityArithmetic(t *testing.T) {
 	})
 	mfs.PutRawStableFile(filepath.Join(dBase, raftstore.ManifestFileName), nzMan)
 	if _, _, err := raftstore.Open(dBase, cfg, "node-1", raftstore.Options{FS: mfs}); err == nil {
-		t.Fatalf("Open must reject nonzero base manifest")
+		t.Fatalf("Open must reject invalid nonzero base manifest")
 	} else {
-		assertErrorCode(t, err, model.ErrNotImplemented)
+		assertErrorCode(t, err, model.ErrCorruption)
 	}
 
 	// Max representable index check: math.MaxUint64 rejected across EncodeLogRecord, PlanReconciliation, AppendEntries, ScanLogReader.

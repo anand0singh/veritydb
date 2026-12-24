@@ -86,13 +86,14 @@ func (h HardState) Equal(other HardState) bool {
 		h.VotedFor == other.VotedFor
 }
 
-// Manifest represents the validated 72-byte VDBRMF01 manifest.
+// Manifest represents the validated VDBRMF01 (72-byte) or VDBRMF02 (136-byte) manifest.
 type Manifest struct {
 	Version            uint16
 	IdentityDigest     [32]byte
 	SelectedGeneration uint64
 	BaseIndex          uint64
 	BaseTerm           uint64
+	Snapshot           SnapshotMeta
 }
 
 // LogHeader represents the validated 72-byte VDBRLG01 generation log file header.

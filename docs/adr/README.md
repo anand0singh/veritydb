@@ -12,7 +12,7 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-006](ADR-006.md) | Durable Session Identities and Strict Sequential Request Admission | Accepted | Phase 01 / 08 |
 | [ADR-007](ADR-007.md) | Storage and Durability Authority Separation (Local Journal vs. Raft Log) | Accepted | Phase 02 / 06 |
 | [ADR-008](ADR-008.md) | Strong Read Fences via Quorum-Committed Read Barriers | Accepted (Phase 09) | Phase 09 |
-| [ADR-009](ADR-009.md) | Recovery Snapshots, History Retention, and Gated Log Compaction | Proposed (normative contract) | Phase 10 / 11 |
+| [ADR-009](ADR-009.md) | Recovery Snapshots, History Retention, and Gated Log Compaction | Accepted (Phase 10 snapshots; Phase 11 compaction pending) | Phase 10 / 11 |
 | [ADR-010](ADR-010.md) | Strict Configuration Schema, Semantic vs. Operational Limits | Accepted | Phase 01 |
 | [ADR-011](ADR-011.md) | Transport Boundary and Bounded Peer/Client RPC Adapters | Accepted (Phase 05) | Phase 05 / 12 |
 | [ADR-012](ADR-012.md) | Deterministic Testability, Independent Oracles, and Fault Isolation | Accepted | Phase 01+ |
@@ -60,3 +60,8 @@ All decisions below were authored and self-reviewed by the implementing engineer
 | [ADR-054](ADR-054.md) | Conservative Role-Change Authorization Policy for Read Barriers | Accepted | Phase 09 |
 | [ADR-055](ADR-055.md) | Versioned `POST /v2/read` (Default `LINEARIZABLE`) and Preserved `/v1/read` Adapter | Accepted | Phase 09 |
 | [ADR-056](ADR-056.md) | Bounded Read Resource Limits, `VersionNotifier`, and Bounded Linearizability Checker | Accepted | Phase 09 |
+| [ADR-057](ADR-057.md) | Canonical `VDBSNP01` Recovery Snapshot Envelope Wrapping `VDBSTA08` | Accepted | Phase 10 |
+| [ADR-058](ADR-058.md) | Single 136-Byte `VDBRMF02` Manifest for Atomic Log + Snapshot Selection | Accepted | Phase 10 |
+| [ADR-059](ADR-059.md) | Local Checkpoint vs. Remote Install With Zero Compaction in Phase 10 | Accepted | Phase 10 |
+| [ADR-060](ADR-060.md) | Contiguous Per-Chunk-Synced Staging and Receipt Semantics | Accepted | Phase 10 |
+| [ADR-061](ADR-061.md) | Conservative Install Eligibility, Apply Fencing, and Base-Aware Raft | Accepted | Phase 10 |

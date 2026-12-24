@@ -1182,9 +1182,12 @@ func TestP06CMT08BacktrackingAndAcceleratedHintBounds(t *testing.T) {
 	if _, c, _ := raft.ComputeNextAfterConflict(10, 0, 5, 5, wire.AppendEntriesResponse{ConflictKind: wire.ConflictMissingSuffix, ConflictIndex: 4}, lastIdx); !c {
 		t.Fatalf("expected contradiction when attemptNext <= confirmedMatch+1")
 	}
-	// CompactedBoundary hint in Phase 06 triggers anomalous flag.
-	if _, c, _ := raft.ComputeNextAfterConflict(10, 0, 0, 5, wire.AppendEntriesResponse{ConflictKind: wire.ConflictCompactedBoundary, ConflictIndex: 2, ConflictTerm: 1}, lastIdx); !c {
-		t.Fatalf("expected compacted boundary flagged anomalous in Phase 06")
+	// Phase 10: CompactedBoundary hint backtracks safely without fabricating matchIndex; contradiction below base/match still flags.
+	if next3, c, _ := raft.ComputeNextAfterConflict(10, 0, 0, 5, wire.AppendEntriesResponse{ConflictKind: wire.ConflictCompactedBoundary, ConflictIndex: 2, ConflictTerm: 1}, lastIdx); c || next3 != 3 {
+		t.Fatalf("expected safe compacted boundary step (3, false), got (%d, %v)", next3, c)
+	}
+	if _, c, _ := raft.ComputeNextAfterConflict(10, 0, 4, 6, wire.AppendEntriesResponse{ConflictKind: wire.ConflictCompactedBoundary, ConflictIndex: 2, ConflictTerm: 1}, lastIdx); !c {
+		t.Fatalf("expected compacted boundary below confirmed match flagged contradictory")
 	}
 }
 

@@ -62,6 +62,12 @@ type RecoveryReport struct {
 	TruncatedTailBytes   int64      `json:"truncated_tail_bytes"`
 	OrphanGenerations    []uint64   `json:"orphan_generations,omitempty"`
 	LeftoverTempFileSeen bool       `json:"leftover_temp_file_seen"`
+	SnapshotGeneration   uint64     `json:"snapshot_generation,omitempty"`
+	SnapshotIndex        uint64     `json:"snapshot_index,omitempty"`
+	SnapshotTerm         uint64     `json:"snapshot_term,omitempty"`
+	SnapshotLength       uint64     `json:"snapshot_length,omitempty"`
+	SnapshotSHA256Hex    string     `json:"snapshot_sha256_hex,omitempty"`
+	OrphanSnapshots      []uint64   `json:"orphan_snapshots,omitempty"`
 }
 
 // VerificationReport summarizes non-mutating Verify checks on a consensus directory.
@@ -98,10 +104,11 @@ type Store struct {
 	entries      []wire.LogEntry
 	retainedB    int64
 
-	maxSeenGen uint64
-	tempSeq    uint64
-	maxEntries int
-	maxBytes   int64
+	maxSeenGen     uint64
+	maxSeenSnapGen uint64
+	tempSeq        uint64
+	maxEntries     int
+	maxBytes       int64
 
 	healthy   bool
 	closed    bool
@@ -354,6 +361,7 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 	hasHardState := false
 	hasManifest := false
 	var allLogGens []uint64
+	var allSnapGens []uint64
 	for _, n := range names {
 		switch {
 		case n == LockFileName:
@@ -372,6 +380,8 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 		default:
 			if g, ok := ParseLogFileName(n); ok {
 				allLogGens = append(allLogGens, g)
+			} else if sg, ok := ParseSnapshotFileName(n); ok {
+				allSnapGens = append(allSnapGens, sg)
 			} else {
 				return nil, rep, model.FormatCodedError(model.ErrInvalidConfig, model.CategoryConfig, "dir",
 					"unexpected file %q in consensus directory", n)
@@ -416,17 +426,46 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 		return nil, rep, err
 	}
 
-	rawMan, err := readWholeRegularFile(fsys, filepath.Join(cleanDir, ManifestFileName), ManifestSize)
+	rawMan, err := readWholeRegularFile(fsys, filepath.Join(cleanDir, ManifestFileName), ManifestV2Size)
 	if err != nil {
 		return nil, rep, err
 	}
-	man, err := DecodeManifest(rawMan, idRec.DigestSHA256)
+	man, err := DecodeManifestAny(rawMan, idRec.DigestSHA256)
 	if err != nil {
 		return nil, rep, err
 	}
-	if man.BaseIndex != 0 || man.BaseTerm != 0 {
-		return nil, rep, model.FormatCodedError(model.ErrNotImplemented, model.CategoryUnsupported, "manifest.base",
-			"nonzero manifest base (%d, %d) requires snapshot installation (Phase 10)", man.BaseIndex, man.BaseTerm)
+	if man.BaseTerm > hs.CurrentTerm {
+		return nil, rep, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "manifest.base_term",
+			"manifest base term %d exceeds durable current_term %d", man.BaseTerm, hs.CurrentTerm)
+	}
+	if man.Snapshot.HasSnapshot() && man.Snapshot.Term > hs.CurrentTerm {
+		return nil, rep, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "manifest.snapshot_term",
+			"manifest snapshot term %d exceeds durable current_term %d", man.Snapshot.Term, hs.CurrentTerm)
+	}
+
+	var maxSnapGen uint64 = man.Snapshot.Generation
+	var orphanSnaps []uint64
+	foundSelectedSnap := !man.Snapshot.HasSnapshot()
+	for _, sg := range allSnapGens {
+		if sg > maxSnapGen {
+			maxSnapGen = sg
+		}
+		if man.Snapshot.HasSnapshot() && sg == man.Snapshot.Generation {
+			foundSelectedSnap = true
+		} else {
+			orphanSnaps = append(orphanSnaps, sg)
+		}
+	}
+	sort.Slice(orphanSnaps, func(i, j int) bool { return orphanSnaps[i] < orphanSnaps[j] })
+	if !foundSelectedSnap {
+		return nil, rep, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "snapshot.selected",
+			"selected snapshot file %s is missing", SnapshotFileName(man.Snapshot.Generation))
+	}
+	if man.Snapshot.HasSnapshot() {
+		snapPath := filepath.Join(cleanDir, SnapshotFileName(man.Snapshot.Generation))
+		if err := verifySnapshotFileBytes(fsys, snapPath, man.Snapshot); err != nil {
+			return nil, rep, err
+		}
 	}
 
 	var maxGen uint64 = man.SelectedGeneration
@@ -492,6 +531,14 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 	rep.BaseTerm = man.BaseTerm
 	rep.ScanStatus = scan.Status
 	rep.OrphanGenerations = orphans
+	rep.OrphanSnapshots = orphanSnaps
+	if man.Snapshot.HasSnapshot() {
+		rep.SnapshotGeneration = man.Snapshot.Generation
+		rep.SnapshotIndex = man.Snapshot.Index
+		rep.SnapshotTerm = man.Snapshot.Term
+		rep.SnapshotLength = man.Snapshot.Length
+		rep.SnapshotSHA256Hex = fmt.Sprintf("%x", man.Snapshot.SHA256)
+	}
 
 	switch scan.Status {
 	case ScanCleanEOF:
@@ -537,6 +584,15 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 			"corrupt selected log at offset %d: %s", scan.InvalidOffset, scan.Reason)
 	}
 
+	if man.Snapshot.HasSnapshot() {
+		snapTerm, ok := TermAt(man.BaseIndex, man.BaseTerm, scan.Entries, man.Snapshot.Index)
+		if !ok || snapTerm != man.Snapshot.Term {
+			return nil, rep, model.FormatCodedError(model.ErrCorruption, model.CategoryCorruption, "manifest.snapshot_match",
+				"selected snapshot (%d,%d) inconsistent with log term (%d, present=%v)",
+				man.Snapshot.Index, man.Snapshot.Term, snapTerm, ok)
+		}
+	}
+
 	if _, err := logFile.Seek(scan.ValidEndOffset, io.SeekStart); err != nil {
 		return nil, rep, model.WrapError(model.ErrIO, model.CategoryStorage, "log.seek", "failed seeking to validated log end", err)
 	}
@@ -563,6 +619,7 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 		entries:        scan.Entries,
 		retainedB:      scan.RetainedBytes,
 		maxSeenGen:     maxGen,
+		maxSeenSnapGen: maxSnapGen,
 		maxEntries:     maxEnt,
 		maxBytes:       maxB,
 		healthy:        true,
@@ -816,6 +873,10 @@ func (s *Store) ReplaceSuffix(conflictIndex uint64, entries []wire.LogEntry) err
 		return model.FormatCodedError(model.ErrInvalidCommand, model.CategoryValidation, "replace.conflict_index",
 			"conflict_index %d outside retained range %d..%d", conflictIndex, s.manifest.BaseIndex+1, last.Index)
 	}
+	if s.manifest.Snapshot.HasSnapshot() && conflictIndex <= s.manifest.Snapshot.Index {
+		return model.FormatCodedError(model.ErrInvariantViolation, model.CategoryConsistency, "replace.snapshot_protected",
+			"refusing suffix replacement at %d at or below selected snapshot %d", conflictIndex, s.manifest.Snapshot.Index)
+	}
 
 	keepCount := int(conflictIndex - s.manifest.BaseIndex - 1)
 	prefix := s.entries[:keepCount]
@@ -914,40 +975,15 @@ func (s *Store) ReplaceSuffix(conflictIndex uint64, entries []wire.LogEntry) err
 	}
 
 	newMan := Manifest{
-		Version:            FormatVersion,
+		Version:            s.manifest.Version,
 		IdentityDigest:     s.identityDigest,
 		SelectedGeneration: newGen,
 		BaseIndex:          s.manifest.BaseIndex,
 		BaseTerm:           s.manifest.BaseTerm,
+		Snapshot:           s.manifest.Snapshot,
 	}
-	newManBytes, err := EncodeManifest(newMan)
-	if err != nil {
-		return s.poisonLocked(err)
-	}
-	tmpManPath, err := s.nextTempPathLocked(ManifestFileName)
-	if err != nil {
-		return s.poisonLocked(err)
-	}
-	manF, err := s.fs.OpenFile(tmpManPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return s.poisonLocked(err)
-	}
-	if _, err := fsutil.WriteAll(manF, newManBytes); err != nil {
-		_ = manF.Close()
-		return s.poisonLocked(err)
-	}
-	if err := manF.Sync(); err != nil {
-		_ = manF.Close()
-		return s.poisonLocked(model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "replace.manifest_sync", "failed syncing replacement manifest", err))
-	}
-	if err := manF.Close(); err != nil {
-		return s.poisonLocked(model.WrapError(model.ErrStorageFailure, model.CategoryStorage, "replace.manifest_close", "failed closing replacement manifest", err))
-	}
-	if err := s.fs.RenameReplace(tmpManPath, filepath.Join(s.dir, ManifestFileName)); err != nil {
-		return s.poisonLocked(err)
-	}
-	if err := s.fs.SyncDir(s.dir); err != nil {
-		return s.poisonLocked(err)
+	if err := s.writeManifestAtomicLocked(newMan); err != nil {
+		return err
 	}
 
 	// Open the newly selected generation handle cleanly and publish in memory before closing the old handle.
