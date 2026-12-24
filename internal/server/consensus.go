@@ -639,13 +639,16 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			"install-snapshot-v1",
 			"log-compaction-v1",
 			"generation-reclamation-v1",
+			"client-sdk-v1",
+			"cluster-launcher-v1",
 			"health-live",
 			"health-transport-ready",
 			"health-ready-local-eligibility",
 			"status",
 		}
 		st.UnsupportedCapabilities = []string{
-			"cluster-launcher-and-session-sdk (Phase 12)",
+			"expanded-observability-and-fault-controls (Phase 13)",
+			"stress-campaign-and-release-freeze (Phase 14-15)",
 		}
 	} else {
 		st.Mode = "consensus-only"

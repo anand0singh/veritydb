@@ -230,11 +230,11 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 		t.Fatalf("capabilities missing local/session/read-v2 commands: %+v", caps.SupportedCommands)
 	}
 	joinedUnsup := strings.Join(caps.UnsupportedCapabilities, ",")
-	if !strings.Contains(joinedUnsup, "recovery-snapshots-and-compaction") {
-		t.Fatalf("capabilities missing unsupported disclosures: %+v", caps.UnsupportedCapabilities)
+	if !strings.Contains(joinedUnsup, "Phase 13") {
+		t.Fatalf("capabilities missing Phase 13+ unsupported disclosures: %+v", caps.UnsupportedCapabilities)
 	}
 
-	// Distributed/transactional CLI routes remain refused honestly with ERR_NOT_IMPLEMENTED
+	// Top-level distributed CLI commands now route through pkg/client and reject missing flags with exit 2.
 	for _, args := range [][]string{
 		{"transfer", "--json"},
 		{"txn", "--json"},
@@ -242,22 +242,29 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 		{"get", "--json"},
 		{"get-many", "--json"},
 	} {
-		out, errOut, code := runSubprocess(t, bins["verityctl"], args...)
-		if code != 1 || strings.TrimSpace(out) != "" {
-			t.Fatalf("verityctl %v: code=%d stdout=%q stderr=%q", args, code, out, errOut)
+		out, _, code := runSubprocess(t, bins["verityctl"], args...)
+		if code != 2 {
+			t.Fatalf("verityctl %v: expected exit 2 validation error, got code=%d stdout=%q", args, code, out)
 		}
-		var env protocol.ErrorEnvelope
-		if err := json.Unmarshal([]byte(errOut), &env); err != nil || env.Code != model.ErrNotImplemented {
-			t.Fatalf("verityctl %v expected ERR_NOT_IMPLEMENTED, got %q", args, errOut)
+		var env struct {
+			Category string `json:"category"`
+			Code     string `json:"code"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil || env.Category != "VALIDATION_ERROR" {
+			t.Fatalf("verityctl %v expected JSON VALIDATION_ERROR on stdout, got %q (%v)", args, out, err)
 		}
 	}
 
-	// Deferred launcher operations on verityd start and veritycluster up still refuse with ERR_NOT_IMPLEMENTED
-	for _, bin := range []string{"verityd", "veritycluster"} {
-		sub := "start"
-		if bin == "veritycluster" {
-			sub = "up"
-		}
+	// Deferred verityd start and veritycluster partition still refuse with ERR_NOT_IMPLEMENTED.
+	for _, tc := range []struct {
+		bin string
+		sub string
+	}{
+		{"verityd", "start"},
+		{"veritycluster", "partition"},
+	} {
+		bin := tc.bin
+		sub := tc.sub
 		_, errOut, code := runSubprocess(t, bins[bin], sub, "--json")
 		if code != 1 {
 			t.Fatalf("%s %s exited %d, want 1", bin, sub, code)

@@ -664,3 +664,25 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P11-INT-04** | Kill after compaction manifest sync before publish recovers new base | `TestP11INT04_KillAfterCompactionManifestSyncBeforePublish` |
 | **P11-INT-09** | Ten leader-kill recovery trials on compacted cluster | `TestP11INT09_TenCompactedRecoveryTrials` |
 | **P11-INT-10** | Final Phase 11 release-gate audit | `scripts/phase11/main.go`, `TestRequirementsRegistryConsistency` |
+| **SDK-01** | Identity-preserving retry SDK, CLI, and native launcher | `TestP12SDK02_03_05_GoldenOwnershipAndTransfer`, `TestP12SDK04_08_09_ValidationRedirectAndEndpointSafety`, `TestP12SES07_08_MalformedThenReplayAndStickyUnknown`, `TestP12SES05_ResultPersistFailedSeparatesRemoteAcceptance`, `TestP12SDK10_CloseBorrowedTransportAndSessionIsolation`, `TestP12NAT01_PlanValidationAndPortBounds`, `TestP12NAT02_ExplicitInitAndInterruptedResume`, `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestP12INT02_AcknowledgedLeaderKillAndExactReplay`, `TestP12INT03_TenNativeFreshWriteRecoveryTrials`, `TestP12NAT05_OccupiedPortPreservesSentinelAndData` |
+| **P12-I01** | CLI and SDK execute user requests through public database API | `TestP12INT01_And_CLI_NativeCleanQuickstart` |
+| **P12-I02** | Durable logical client retains cluster-bound identity and canonical bytes | `TestP12SES07_08_MalformedThenReplayAndStickyUnknown`, `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
+| **P12-I03** | No transmission precedes confirmed local PENDING persistence | `TestP12SES05_ResultPersistFailedSeparatesRemoteAcceptance` |
+| **P12-I04** | Accepted success and business rejection preserve canonical bytes and original version | `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
+| **P12-I05** | Gap and conflict decisions do not consume pending sequence | `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
+| **P12-I06** | Later nonadmission cannot erase uncertainty of earlier ambiguous attempt | `TestP12SES07_08_MalformedThenReplayAndStickyUnknown` |
+| **P12-I07** | Local result persistence failure never implies rollback or advances sequence | `TestP12SES05_ResultPersistFailedSeparatesRemoteAcceptance` |
+| **P12-I08** | Receipt acknowledgment is explicit and never implicit on close | `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestP12SDK10_CloseBorrowedTransportAndSessionIsolation` |
+| **P12-I09** | Exclusive durable session ownership enforced before network submission | `TestP12SDK10_CloseBorrowedTransportAndSessionIsolation` |
+| **P12-I11** | Terminal response verification binds cluster, member, attempt, and identity | `TestP12SDK04_08_09_ValidationRedirectAndEndpointSafety` |
+| **P12-I12** | Endpoint allowlist cannot expand via redirects or leader hints | `TestP12SDK04_08_09_ValidationRedirectAndEndpointSafety`, `TestP12SES07_08_MalformedThenReplayAndStickyUnknown` |
+| **P12-I14** | Strong reads never silently downgrade; AT_VERSION 0 distinct from omitted | `TestP12SDK04_08_09_ValidationRedirectAndEndpointSafety`, `TestP12INT01_And_CLI_NativeCleanQuickstart` |
+| **P12-I15** | Multi-key reads preserve order and single snapshot with empty binary values | `TestP12INT01_And_CLI_NativeCleanQuickstart` |
+| **P12-I16** | CLI JSON stdout and exit codes distinguish accepted, refused, unknown, and I/O errors | `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
+| **P12-I17** | Explicit init creates one cluster UUID and three distinct members with resume | `TestP12NAT01_PlanValidationAndPortBounds`, `TestP12NAT02_ExplicitInitAndInterruptedResume` |
+| **P12-I21** | Child signaling uses verified live OS handles only | `TestP12INT02_AcknowledgedLeaderKillAndExactReplay`, `TestP12NAT05_OccupiedPortPreservesSentinelAndData` |
+| **P12-I22** | Graceful down and restart preserve all durable state | `TestP12INT01_And_CLI_NativeCleanQuickstart` |
+| **P12-I23** | Passive health checks do not append logged read barriers | `TestP12INT01_And_CLI_NativeCleanQuickstart` |
+| **P12-I29** | Post-ack leader kill and exact successor replay preserve one effect and version T | `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
+| **P12-INT-03** | Ten real native leader-kill to fresh-write recovery trials | `TestP12INT03_TenNativeFreshWriteRecoveryTrials` |
+| **P12-INT-10** | Final Phase 12 verification runner and registry consistency | `scripts/phase12/main.go`, `TestRequirementsRegistryConsistency` |

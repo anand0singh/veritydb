@@ -21,21 +21,24 @@ import (
 	"veritydb/pkg/protocol"
 )
 
-// Documented CLI exit codes for durable session commands:
+// Documented CLI exit codes for durable session commands (Phase 12 FTTDB-P12-01 §5.1):
 //
 //	0: success (ACCEPTED_NEW/ACCEPTED_REPLAY OK, init, status, result, ack-result)
-//	1: operational / local file I/O / NOT_ADMITTED
 //	2: invalid usage / structural validation
 //	3: accepted business rejection (durable! ASSERTION_FAILED, KEY_ABSENT, INVALID_INTEGER, INTEGER_OVERFLOW)
 //	4: ordered identity refusal (NOT accepted! REQUEST_ID_CONFLICT, SEQUENCE_GAP)
-//	5: UNKNOWN / retry budget exhausted / unresolved PENDING
+//	5: definitive nonadmission
+//	6: UNKNOWN / retry budget exhausted / unresolved PENDING (resume required)
+//	7: local durable I/O / lock / receipt persistence failure
+//	8: incompatible protocol / config
+//	9: other operational error
 const (
 	exitSessionOK          = 0
-	exitSessionOpError     = 1
+	exitSessionOpError     = 7
 	exitSessionUsage       = 2
 	exitSessionBizRejected = 3
 	exitSessionRefused     = 4
-	exitSessionUnknown     = 5
+	exitSessionUnknown     = 6
 )
 
 func runSession(args []string, stdout, stderr io.Writer) int {
@@ -141,20 +144,28 @@ func runSessionBegin(args []string, stdout, stderr io.Writer) int {
 	dir := fs.String("dir", "", "durable client session directory")
 	cfgPath := fs.String("config", "", "cluster config JSON path")
 	filePath := fs.String("file", "", "strict transaction JSON file (optional if --src/--dst/--amount given)")
+	cmdAlias := fs.String("command", "", "alias for --file")
 	src := fs.String("src", "", "transfer source key")
 	dst := fs.String("dst", "", "transfer destination key")
 	amount := fs.Int64("amount", 0, "positive transfer amount")
 	andResume := fs.Bool("resume", false, "immediately transmit & retry after durable PENDING sync")
 	totalTimeoutMS := fs.Int("total-timeout-ms", 10000, "retry total deadline ms (with --resume)")
-	attemptTimeoutMS := fs.Int("attempt-timeout-ms", 1000, "per-attempt deadline ms (with --resume)")
-	maxAttempts := fs.Int("max-attempts", 12, "maximum attempts (with --resume)")
+	attemptTimeoutMS := fs.Int("attempt-timeout-ms", 750, "per-attempt deadline ms (with --resume)")
+	maxAttempts := fs.Int("max-attempts", 16, "maximum attempts (with --resume)")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitSessionUsage
 	}
 	if fs.NArg() != 0 || *dir == "" || *cfgPath == "" {
-		fmt.Fprintln(stderr, "usage: verityctl session begin --dir <path> --config <path> (--file <json> | --src K --dst K --amount N) [--resume] [--json]")
+		fmt.Fprintln(stderr, "usage: verityctl session begin --dir <path> --config <path> (--file|--command <json> | --src K --dst K --amount N) [--resume] [--json]")
 		return exitSessionUsage
+	}
+	if *filePath != "" && *cmdAlias != "" {
+		fmt.Fprintln(stderr, "specify either --file or --command, not both")
+		return exitSessionUsage
+	}
+	if *filePath == "" {
+		*filePath = *cmdAlias
 	}
 	hasTransfer := *src != "" || *dst != "" || *amount != 0
 	if (*filePath == "" && !hasTransfer) || (*filePath != "" && hasTransfer) {
@@ -218,8 +229,8 @@ func runSessionResume(args []string, stdout, stderr io.Writer) int {
 	cfgPath := fs.String("config", "", "cluster config JSON path")
 	endpointsFlag := fs.String("endpoints", "", "optional comma-separated configured client URL override")
 	totalTimeoutMS := fs.Int("total-timeout-ms", 10000, "retry total deadline ms")
-	attemptTimeoutMS := fs.Int("attempt-timeout-ms", 1000, "per-attempt deadline ms")
-	maxAttempts := fs.Int("max-attempts", 12, "maximum attempts")
+	attemptTimeoutMS := fs.Int("attempt-timeout-ms", 750, "per-attempt deadline ms")
+	maxAttempts := fs.Int("max-attempts", 16, "maximum attempts")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitSessionUsage
@@ -418,13 +429,21 @@ func runSessionAckResult(args []string, stdout, stderr io.Writer) int {
 	cfgPath := fs.String("config", "", "cluster config JSON path")
 	seq := fs.Uint64("seq", 0, "optional expected slot sequence")
 	resSHA := fs.String("result-sha256", "", "optional expected VDBRES01 SHA-256 hex digest")
+	receiptAlias := fs.String("receipt", "", "alias for --result-sha256")
 	jsonOut := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return exitSessionUsage
 	}
 	if fs.NArg() != 0 || *dir == "" || *cfgPath == "" {
-		fmt.Fprintln(stderr, "usage: verityctl session ack-result --dir <path> --config <path> [--seq N] [--result-sha256 HEX] [--json]")
+		fmt.Fprintln(stderr, "usage: verityctl session ack-result --dir <path> --config <path> [--seq N] [--result-sha256|--receipt HEX] [--json]")
 		return exitSessionUsage
+	}
+	if *resSHA != "" && *receiptAlias != "" {
+		fmt.Fprintln(stderr, "specify either --result-sha256 or --receipt, not both")
+		return exitSessionUsage
+	}
+	if *resSHA == "" {
+		*resSHA = *receiptAlias
 	}
 	var wantSum *[32]byte
 	if *resSHA != "" {

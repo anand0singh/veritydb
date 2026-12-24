@@ -1,0 +1,25 @@
+# Exclude VCS metadata, local databases, client sessions, build outputs, and artifacts.
+.git/
+.gitignore
+artifacts/
+bin/
+data/
+logs/
+tmp/
+*.wal
+*.wal*
+*.bin
+*.lock
+*.tmp
+*.log
+*.jsonl
+*.exe
+*.db
+.env
+.env.*
+docs/
+examples/
+scripts/
+tests/
+Makefile
+README.md

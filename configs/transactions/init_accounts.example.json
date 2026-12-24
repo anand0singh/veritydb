@@ -1,0 +1,10 @@
+{
+  "assertions": [
+    { "kind": "ABSENT", "key": "acct:A" },
+    { "kind": "ABSENT", "key": "acct:B" }
+  ],
+  "mutations": [
+    { "kind": "PUT", "key": "acct:A", "value_b64": "AAAAAAAAA+g=" },
+    { "kind": "PUT", "key": "acct:B", "value_b64": "AAAAAAAAASw=" }
+  ]
+}

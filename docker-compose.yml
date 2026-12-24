@@ -1,0 +1,163 @@
+# VerityDB 3-voter isolated Docker Compose topology (FTTDB-P12-01 §8.3).
+#
+# Explicit initialization is REQUIRED before `docker compose up -d`:
+#   docker compose --profile init run --rm --no-deps init-node1
+#   docker compose --profile init run --rm --no-deps init-node2
+#   docker compose --profile init run --rm --no-deps init-node3
+#   docker compose up -d node1 node2 node3
+#
+# Ordinary shutdown preserves all named volumes and client session state:
+#   docker compose down
+# NEVER pass `-v` unless deliberately destroying a disposable project's data.
+#
+# Security boundary: trusted isolated bridge network only; NO TLS/auth.
+# Peer ports (17000) are NEVER published to the host. Client ports bind loopback only.
+
+services:
+  init-node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veritydb:0.12.0-dist
+    profiles: ["init"]
+    user: "65532:65532"
+    entrypoint: ["/usr/local/bin/verityd"]
+    command: ["consensus", "init", "--config", "/etc/veritydb/cluster.json", "--node", "node-1", "--data-dir", "/var/lib/veritydb/node-1", "--semantics-epoch", "8", "--json"]
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node1_data:/var/lib/veritydb/node-1
+    networks:
+      - veritynet
+
+  init-node2:
+    image: veritydb:0.12.0-dist
+    profiles: ["init"]
+    user: "65532:65532"
+    entrypoint: ["/usr/local/bin/verityd"]
+    command: ["consensus", "init", "--config", "/etc/veritydb/cluster.json", "--node", "node-2", "--data-dir", "/var/lib/veritydb/node-2", "--semantics-epoch", "8", "--json"]
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node2_data:/var/lib/veritydb/node-2
+    networks:
+      - veritynet
+
+  init-node3:
+    image: veritydb:0.12.0-dist
+    profiles: ["init"]
+    user: "65532:65532"
+    entrypoint: ["/usr/local/bin/verityd"]
+    command: ["consensus", "init", "--config", "/etc/veritydb/cluster.json", "--node", "node-3", "--data-dir", "/var/lib/veritydb/node-3", "--semantics-epoch", "8", "--json"]
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node3_data:/var/lib/veritydb/node-3
+    networks:
+      - veritynet
+
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veritydb:0.12.0-dist
+    user: "65532:65532"
+    command: ["serve", "--config", "/etc/veritydb/cluster.json", "--node", "node-1", "--data-dir", "/var/lib/veritydb/node-1", "--json"]
+    read_only: true
+    stop_grace_period: 10s
+    ports:
+      - "127.0.0.1:18001:18000"
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node1_data:/var/lib/veritydb/node-1
+    networks:
+      veritynet:
+        aliases:
+          - node1
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/verityd", "health", "--addr", "node1:18000", "--timeout-ms", "2000"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  node2:
+    image: veritydb:0.12.0-dist
+    user: "65532:65532"
+    command: ["serve", "--config", "/etc/veritydb/cluster.json", "--node", "node-2", "--data-dir", "/var/lib/veritydb/node-2", "--json"]
+    read_only: true
+    stop_grace_period: 10s
+    ports:
+      - "127.0.0.1:18002:18000"
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node2_data:/var/lib/veritydb/node-2
+    networks:
+      veritynet:
+        aliases:
+          - node2
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/verityd", "health", "--addr", "node2:18000", "--timeout-ms", "2000"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  node3:
+    image: veritydb:0.12.0-dist
+    user: "65532:65532"
+    command: ["serve", "--config", "/etc/veritydb/cluster.json", "--node", "node-3", "--data-dir", "/var/lib/veritydb/node-3", "--json"]
+    read_only: true
+    stop_grace_period: 10s
+    ports:
+      - "127.0.0.1:18003:18000"
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - node3_data:/var/lib/veritydb/node-3
+    networks:
+      veritynet:
+        aliases:
+          - node3
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/verityd", "health", "--addr", "node3:18000", "--timeout-ms", "2000"]
+      interval: 5s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # Disposable CLI container retaining durable client session state on its own named volume.
+  cli:
+    image: veritydb:0.12.0-dist
+    profiles: ["cli"]
+    user: "65532:65532"
+    entrypoint: ["/usr/local/bin/verityctl"]
+    read_only: true
+    volumes:
+      - ./configs/cluster.compose.example.json:/etc/veritydb/cluster.json:ro
+      - client_sessions:/var/lib/veritydb-sessions
+    networks:
+      - veritynet
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  node1_data:
+  node2_data:
+  node3_data:
+  client_sessions:
+
+networks:
+  veritynet:
+    driver: bridge
+    internal: false

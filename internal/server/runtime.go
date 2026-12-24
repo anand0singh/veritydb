@@ -440,7 +440,8 @@ func (r *TransportRuntime) statusSnapshot() ClientStatus {
 			"durable-session-dedup (Phase 08)",
 			"linearizable-read-barriers (Phase 09)",
 			"snapshot-installation-and-compaction (Phase 10-11)",
-			"cluster-launcher-and-client-sdk (Phase 12)",
+			"expanded-observability-and-fault-controls (Phase 13)",
+			"stress-campaign-and-release-freeze (Phase 14-15)",
 		},
 		Diagnostics: r.peerServer.DiagnosticsSnapshot(r.peerClient.Diagnostics()),
 	}

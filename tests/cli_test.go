@@ -132,13 +132,8 @@ func TestCLISubprocessUnsupported(t *testing.T) {
 	}{
 		{"verityd", []string{"start", "--json"}},
 		{"verityd", []string{"status", "--json"}},
-		{"verityctl", []string{"put", "--json"}},
-		{"verityctl", []string{"get", "--json"}},
-		{"verityctl", []string{"transfer", "--json"}},
-		{"verityctl", []string{"status", "--json"}},
-		{"veritycluster", []string{"init", "--json"}},
-		{"veritycluster", []string{"up", "--json"}},
-		{"veritycluster", []string{"leader", "--json"}},
+		{"veritycluster", []string{"partition", "--json"}},
+		{"veritycluster", []string{"heal", "--json"}},
 		{"veritycluster", []string{"demo", "--json"}},
 	}
 

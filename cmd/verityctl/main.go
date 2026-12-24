@@ -1,7 +1,7 @@
 // Command verityctl is the VerityDB human and automation CLI client.
-// Supports Phase 07 narrow one-attempt replicated client commands (`verityctl client status|txn|transfer|read`),
-// Phase 04 single-node local atomic WAL storage (`verityctl local ...`), and Phase 01 model inspection.
-// Top-level session/SDK commands remain refused honestly with ERR_NOT_IMPLEMENTED until Phases 08-12.
+// Wraps the public pkg/client SDK for durable session transactions, explicit stateless
+// submissions, consistent reads (LINEARIZABLE default, AT_VERSION, LOCAL), cluster status,
+// and config validation, alongside legacy local single-node WAL and model inspection commands.
 package main
 
 import (
@@ -50,10 +50,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runClient(args[1:], stdout, stderr)
 	case "session":
 		return runSession(args[1:], stdout, stderr)
-	case "init-session", "txn", "put", "get", "get-many", "delete", "add", "transfer", "status", "resume":
-		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
-			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"verityctl %q is not implemented in %s (full SDK routing belongs to Phase 12; use `verityctl session` or `verityctl client`)", args[0], protocol.PhaseIdentifier))
+	case "validate-config":
+		return runValidateConfig(args[1:], stdout, stderr)
+	case "status":
+		return runTopStatus(args[1:], stdout, stderr)
+	case "get":
+		return runTopRead("get", false, args[1:], stdout, stderr)
+	case "get-many":
+		return runTopRead("get-many", true, args[1:], stdout, stderr)
+	case "txn", "put", "delete", "add", "transfer":
+		return runTopWrite(args[0], args[1:], stdout, stderr)
+	case "init-session":
+		return runSession(append([]string{"init"}, args[1:]...), stdout, stderr)
+	case "resume":
+		return runSession(append([]string{"resume"}, args[1:]...), stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -89,13 +99,20 @@ Supported commands:
   client read --endpoint <url> --mode <LOCAL|HISTORICAL> [--version N] (--key S | --key-b64 B)... [--json]
   session init --dir <path> --config <path> [--json]
   session status --dir <path> --config <path> [--json]
-  session begin --dir <path> --config <path> (--file <json> | --src K --dst K --amount N) [--resume] [--json]
+  session begin --dir <path> --config <path> (--file|--command <json> | --src K --dst K --amount N) [--resume] [--json]
   session resume --dir <path> --config <path> [--endpoints u1,u2,...] [--total-timeout-ms N] [--attempt-timeout-ms N] [--max-attempts N] [--json]
   session result --dir <path> --config <path> [--json]
-  session ack-result --dir <path> --config <path> [--seq N] [--result-sha256 HEX] [--json]
+  session ack-result --dir <path> --config <path> [--seq N] [--result-sha256|--receipt HEX] [--json]
+  validate-config --file <path> [--json]
+  status --config <path> [--endpoint <url> | --endpoints u1,u2,u3] [--json]
+  get --config <path> (--key S | --key-b64 B | KEY) [--mode LINEARIZABLE|AT_VERSION|LOCAL] [--at-version N | --min-version N] [--wait] [--json]
+  get-many --config <path> (--key S | --key-b64 B)... [--mode ...] [--json]
+  txn|put|delete|add|transfer --config <path> (--session <dir> | --stateless --client-id HEX --sequence N) [flags] [--json]
 
-Unsupported distributed SDK / durable session commands (exit 1 with ERR_NOT_IMPLEMENTED):
-  init-session, txn, put, get, get-many, delete, add, transfer, status, resume`)
+Exit codes (distributed SDK / durable session commands):
+  0 OK   2 usage/validation   3 accepted rejection   4 identity refusal
+  5 nonadmission/read unavailable   6 UNKNOWN (resume required)
+  7 local durable I/O / lock / receipt persist failed   8 protocol/config incompatible   9 other`)
 }
 
 func hasJSONFlag(args []string) bool {
@@ -152,6 +169,15 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 		SupportedCommands: []string{
 			"version",
 			"capabilities",
+			"validate-config",
+			"status",
+			"get (LINEARIZABLE default | AT_VERSION | LOCAL)",
+			"get-many (LINEARIZABLE default | AT_VERSION | LOCAL)",
+			"txn (durable --session or explicit --stateless)",
+			"put (durable --session or explicit --stateless)",
+			"delete (durable --session or explicit --stateless)",
+			"add (durable --session or explicit --stateless)",
+			"transfer (durable --session or explicit --stateless)",
 			"model inspect",
 			"local init",
 			"local put",
@@ -178,8 +204,8 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"session ack-result (explicit receipt)",
 		},
 		UnsupportedCapabilities: []string{
-			"recovery-snapshots-and-compaction (Phase 10-11)",
-			"client-sdk-and-cluster-launcher (Phase 12)",
+			"expanded-observability-and-fault-controls (Phase 13)",
+			"stress-campaign-and-release-freeze (Phase 14-15)",
 		},
 	}
 	if *jsonOut {
