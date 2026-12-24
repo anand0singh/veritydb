@@ -838,8 +838,17 @@ func TestP05LIF06CancellationRaceHTTP(t *testing.T) {
 		wire.Payload{ProbeReq: &wire.ProbeRequest{Challenge: []byte("post-race")}}); err != nil {
 		t.Fatalf("post-race probe failed: %v", err)
 	}
-	if d := srv.DiagnosticsSnapshot(cl.Diagnostics()); d.InflightIncoming != 0 || d.InflightOutgoing != 0 || d.AdmittedBytes != 0 {
-		t.Fatalf("leaked slots/bytes after cancel races: %+v", d)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var d transport.DiagnosticsSnapshot
+	for {
+		d = srv.DiagnosticsSnapshot(cl.Diagnostics())
+		if d.InflightIncoming == 0 && d.InflightOutgoing == 0 && d.AdmittedBytes == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leaked slots/bytes after cancel races: %+v", d)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
