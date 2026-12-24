@@ -14,9 +14,6 @@ import (
 	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/raftstore"
-	"veritydb/internal/session"
-	"veritydb/internal/snapshot"
-	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 )
@@ -59,12 +56,8 @@ type NodeConfig struct {
 	EventSink                    func(DiagEvent)
 	OnAppliedBoundary            func(incarnation, boundary uint64)
 	ClusterID                    []byte
-	MaxImageBytes                uint64
-	StagingQuotaBytes            uint64
-	MaxDecodedRootBytes          uint64
 	SnapshotChunkBytes           int
-	SnapshotProvider             func() (*mvcc.Root, *session.Table, uint64, error)
-	OnSnapshotInstalled          func(root *mvcc.Root, sessions *session.Table, index, term uint64) error
+	SnapshotCoord                SnapshotCoordinator
 	BeforeSnapshotManifestRename func()
 	BeforeSnapshotPublish        func()
 }
@@ -172,7 +165,6 @@ type Node struct {
 	maxIngBytes int
 
 	snapMu       sync.Mutex
-	staging      *snapshot.StagingManager
 	consPauseMu  sync.Mutex
 	consPauseReq bool
 	consPausedCh chan struct{}
@@ -300,7 +292,6 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		doneCh:       make(chan struct{}),
 		evSink:       cfg.EventSink,
 		maxIngBytes:  maxIngBytes,
-		staging:      snapshot.NewStagingManager(cfg.Store.Dir(), cfg.MaxImageBytes, cfg.StagingQuotaBytes),
 		consPausedCh: make(chan struct{}, 1),
 		consResumeCh: make(chan struct{}, 1),
 	}
@@ -1290,8 +1281,8 @@ func (n *Node) Close(ctx context.Context) error {
 		go func() {
 			n.wg.Wait()
 			n.rpcWG.Wait()
-			if n.staging != nil {
-				n.staging.Abort()
+			if n.cfg.SnapshotCoord != nil {
+				n.cfg.SnapshotCoord.AbortAllStaging()
 			}
 			close(n.doneCh)
 		}()

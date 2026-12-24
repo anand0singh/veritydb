@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,7 +23,6 @@ import (
 	"veritydb/internal/session"
 	"veritydb/internal/snapshot"
 	"veritydb/internal/statemachine"
-	"veritydb/internal/storage/mvcc"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 	"veritydb/pkg/protocol"
@@ -414,18 +414,16 @@ func (c *ConsensusRuntime) Start() error {
 		}
 	}
 
-	var snapProvider func() (*mvcc.Root, *session.Table, uint64, error)
-	var onSnapInstalled func(root *mvcc.Root, sessions *session.Table, index, term uint64) error
+	var snapCoord raft.SnapshotCoordinator
 	if c.opts.EnableStateMachine && c.sm != nil {
-		snapProvider = func() (*mvcc.Root, *session.Table, uint64, error) {
-			pub, serr := c.sm.Snapshot()
-			if serr != nil {
-				return nil, nil, 0, serr
-			}
-			return pub.Root, pub.Sessions, pub.Boundary, nil
-		}
-		onSnapInstalled = func(root *mvcc.Root, sessions *session.Table, index, term uint64) error {
-			return c.sm.ResetToSnapshot(root, sessions, index, term)
+		snapCoord = &consensusSnapshotCoord{
+			store:     c.store,
+			sm:        c.sm,
+			clusterID: c.cfg.ClusterID[:],
+			limits:    c.cfg.Limits,
+			maxImg:    c.opts.MaxImageBytes,
+			maxRoot:   c.opts.MaxDecodedRootBytes,
+			staging:   snapshot.NewStagingManager(c.store.Dir(), c.opts.MaxImageBytes, c.opts.StagingQuotaBytes),
 		}
 	}
 
@@ -449,12 +447,8 @@ func (c *ConsensusRuntime) Start() error {
 		RetryMS:                      c.opts.RetryMS,
 		EventSink:                    c.opts.EventSink,
 		ClusterID:                    c.cfg.ClusterID[:],
-		MaxImageBytes:                c.opts.MaxImageBytes,
-		StagingQuotaBytes:            c.opts.StagingQuotaBytes,
-		MaxDecodedRootBytes:          c.opts.MaxDecodedRootBytes,
 		SnapshotChunkBytes:           c.opts.SnapshotChunkBytes,
-		SnapshotProvider:             snapProvider,
-		OnSnapshotInstalled:          onSnapInstalled,
+		SnapshotCoord:                snapCoord,
 		BeforeSnapshotManifestRename: c.opts.BeforeSnapshotManifestRename,
 		BeforeSnapshotPublish:        c.opts.BeforeSnapshotPublish,
 		OnAppliedBoundary: func(inc, boundary uint64) {
@@ -839,3 +833,94 @@ func (c *ConsensusRuntime) Close() error {
 
 var _ = sha256.Size
 var _ = fmt.Sprintf
+
+type preparedSnapAdapter struct {
+	dec  *snapshot.DecodedSnapshot
+	sm   *statemachine.Machine
+	idx  uint64
+	term uint64
+}
+
+func (p *preparedSnapAdapter) TotalBytes() uint64   { return p.dec.Summary.TotalImageLength }
+func (p *preparedSnapAdapter) WireSHA256() [32]byte { return p.dec.Summary.WireImageSHA256 }
+func (p *preparedSnapAdapter) Publish() error {
+	return p.sm.ResetToSnapshot(p.dec.Root, p.dec.Sessions, p.idx, p.term)
+}
+
+type consensusSnapshotCoord struct {
+	store     *raftstore.Store
+	sm        *statemachine.Machine
+	clusterID []byte
+	limits    model.Limits
+	maxImg    uint64
+	maxRoot   uint64
+	staging   *snapshot.StagingManager
+}
+
+func (c *consensusSnapshotCoord) CaptureCheckpoint(_ context.Context, boundary, term uint64) (raftstore.SnapshotMeta, error) {
+	pub, err := c.sm.Snapshot()
+	if err != nil {
+		return raftstore.SnapshotMeta{}, err
+	}
+	meta, _, err := snapshot.CaptureLocalCheckpoint(c.store, pub.Root, pub.Sessions, snapshot.CaptureOptions{
+		ClusterID:      c.clusterID,
+		VoterSetDigest: c.store.VoterSetDigest(),
+		Boundary:       boundary,
+		Term:           term,
+		MaxImageBytes:  c.maxImg,
+		VerifyReadback: true,
+	})
+	return meta, err
+}
+
+func (c *consensusSnapshotCoord) AcceptChunk(clusterID []byte, srcPeer, dstPeer string, incarnation, term uint64, req wire.InstallSnapshotRequest) (uint64, bool, string, bool, error) {
+	res, err := c.staging.AcceptChunk(snapshot.StagingKey{
+		ClusterID:   clusterID,
+		Sender:      srcPeer,
+		Destination: dstPeer,
+		Incarnation: incarnation,
+		Term:        term,
+		TransferID:  req.TransferID,
+		LastIndex:   req.LastIncludedIndex,
+		LastTerm:    req.LastIncludedTerm,
+		TotalBytes:  req.TotalBytes,
+		ImageSHA256: req.ImageSHA256,
+	}, req)
+	return res.NextExpectedOffset, res.Complete, res.TempPath, res.Status == snapshot.ChunkRejected, err
+}
+
+func (c *consensusSnapshotCoord) AbortStagingIfOlderTerm(newTerm uint64) {
+	if _, stTerm, _, active := c.staging.ActiveTransfer(); active && stTerm < newTerm {
+		c.staging.Abort()
+	}
+}
+
+func (c *consensusSnapshotCoord) AbortAllStaging() {
+	c.staging.Abort()
+}
+
+func (c *consensusSnapshotCoord) DecodeAndValidate(stagedPath string, clusterID []byte, voterDigest [32]byte, expectIdx, expectTerm uint64, expectSHA [32]byte) (raft.PreparedSnapshot, error) {
+	f, err := os.Open(stagedPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	dec, err := snapshot.DecodeAndBuild(f, snapshot.DecodeOptions{
+		ExpectedClusterID:      clusterID,
+		ExpectedVoterSetDigest: voterDigest,
+		ExpectedWireSHA256:     &expectSHA,
+		ExpectedBoundary:       &expectIdx,
+		ExpectedTerm:           &expectTerm,
+		MaxImageBytes:          c.maxImg,
+		MaxDecodedRootBytes:    c.maxRoot,
+		Limits:                 c.limits,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &preparedSnapAdapter{dec: dec, sm: c.sm, idx: expectIdx, term: expectTerm}, nil
+}
+
+func (c *consensusSnapshotCoord) PromoteComplete(transferID [16]byte, finalPath string) error {
+	return c.staging.PromoteComplete(transferID, finalPath)
+}

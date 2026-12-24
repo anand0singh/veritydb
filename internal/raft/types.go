@@ -5,6 +5,7 @@ package raft
 
 import (
 	"bytes"
+	"context"
 	"io"
 
 	"veritydb/internal/config"
@@ -48,6 +49,25 @@ type SnapshotStore interface {
 	Dir() string
 	OpenSelectedSnapshot() (io.ReadCloser, raftstore.SnapshotMeta, error)
 	InstallSnapshotPair(snap raftstore.SnapshotMeta, knownCommit uint64, beforeManifestRename func()) (retainedSuffix int, discardedSuffix int, err error)
+}
+
+// PreparedSnapshot is an opaque validated snapshot handle produced by SnapshotCoordinator
+// and published atomically by the host runtime strictly before ReceiptInstalled.
+type PreparedSnapshot interface {
+	TotalBytes() uint64
+	WireSHA256() [32]byte
+	Publish() error
+}
+
+// SnapshotCoordinator decouples package raft from MVCC, session, and VDBSNP01 codec packages
+// so consensus remains strictly isolated from state-machine internals.
+type SnapshotCoordinator interface {
+	CaptureCheckpoint(ctx context.Context, boundary, term uint64) (raftstore.SnapshotMeta, error)
+	AcceptChunk(clusterID []byte, srcPeer, dstPeer string, incarnation, term uint64, req wire.InstallSnapshotRequest) (nextOffset uint64, complete bool, stagedPath string, rejected bool, err error)
+	AbortStagingIfOlderTerm(newTerm uint64)
+	AbortAllStaging()
+	DecodeAndValidate(stagedPath string, clusterID []byte, voterDigest [32]byte, expectIdx, expectTerm uint64, expectSHA [32]byte) (PreparedSnapshot, error)
+	PromoteComplete(transferID [16]byte, finalPath string) error
 }
 
 // EngineConfig configures deterministic consensus behavior and resource caps.

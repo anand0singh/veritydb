@@ -6,16 +6,15 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 
 	"veritydb/internal/config"
 	"veritydb/internal/model"
 	"veritydb/internal/raftstore"
-	"veritydb/internal/snapshot"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 )
+
+const defaultSnapshotChunkBytes = 1 << 20
 
 // CaptureSnapshotTicket returns a pinned (index, term) eligible for local checkpoint capture
 // when the engine is healthy, the consumer has not failed, and consumedIndex > 0.
@@ -216,10 +215,10 @@ func (e *Engine) HandleInstallSnapshotResponse(
 
 // CaptureLocalCheckpoint coordinates a pinned local checkpoint capture at the current
 // confirmed applied boundary (consumedIndex) without deleting log entries or advancing BaseIndex.
-func (n *Node) CaptureLocalCheckpoint(ctx context.Context) (raftstore.SnapshotMeta, snapshot.ImageSummary, error) {
-	if n.cfg.SnapshotProvider == nil {
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{},
-			model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "snapshot", "SnapshotProvider not configured")
+func (n *Node) CaptureLocalCheckpoint(ctx context.Context) (raftstore.SnapshotMeta, error) {
+	if n.cfg.SnapshotCoord == nil {
+		return raftstore.SnapshotMeta{},
+			model.NewError(model.ErrNotImplemented, model.CategoryUnsupported, "snapshot", "SnapshotCoordinator not configured")
 	}
 	type ticketRes struct {
 		idx  uint64
@@ -231,39 +230,24 @@ func (n *Node) CaptureLocalCheckpoint(ctx context.Context) (raftstore.SnapshotMe
 		i, t, ok := o.eng.CaptureSnapshotTicket()
 		ch <- ticketRes{idx: i, term: t, ok: ok}
 	}) {
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{}, context.Canceled
+		return raftstore.SnapshotMeta{}, context.Canceled
 	}
 	var tick ticketRes
 	select {
 	case tick = <-ch:
 	case <-ctx.Done():
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{}, ctx.Err()
+		return raftstore.SnapshotMeta{}, ctx.Err()
 	case <-n.stopCtx.Done():
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{}, context.Canceled
+		return raftstore.SnapshotMeta{}, context.Canceled
 	}
 	if !tick.ok {
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{},
+		return raftstore.SnapshotMeta{},
 			model.NewError(model.ErrVersionNotApplied, model.CategoryConsistency, "snapshot", "no applied boundary eligible for local checkpoint")
 	}
 
-	root, tbl, _, err := n.cfg.SnapshotProvider()
+	meta, err := n.cfg.SnapshotCoord.CaptureCheckpoint(ctx, tick.idx, tick.term)
 	if err != nil {
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{}, err
-	}
-	clusterID := n.cfg.ClusterID
-	if len(clusterID) == 0 {
-		clusterID = n.cfg.Cluster.ClusterID[:]
-	}
-	meta, sum, err := snapshot.CaptureLocalCheckpoint(n.store, root, tbl, snapshot.CaptureOptions{
-		ClusterID:      clusterID,
-		VoterSetDigest: n.store.VoterSetDigest(),
-		Boundary:       tick.idx,
-		Term:           tick.term,
-		MaxImageBytes:  n.cfg.MaxImageBytes,
-		VerifyReadback: true,
-	})
-	if err != nil {
-		return raftstore.SnapshotMeta{}, snapshot.ImageSummary{}, err
+		return raftstore.SnapshotMeta{}, err
 	}
 	_ = n.submitControl(func(o *ownerRuntime) {
 		var eff Effects
@@ -271,7 +255,7 @@ func (n *Node) CaptureLocalCheckpoint(ctx context.Context) (raftstore.SnapshotMe
 			fmt.Sprintf("gen=%d len=%d", meta.Generation, meta.Length))
 		o.processEffects(eff)
 	})
-	return meta, sum, nil
+	return meta, nil
 }
 
 // SendSnapshotResult summarizes a leader-initiated chunked snapshot transfer.
@@ -294,10 +278,10 @@ func (n *Node) SendSnapshotToPeer(ctx context.Context, targetPeer string, chunkB
 		chunkBytes = n.cfg.SnapshotChunkBytes
 	}
 	if chunkBytes <= 0 {
-		chunkBytes = snapshot.DefaultChunkBytes
+		chunkBytes = defaultSnapshotChunkBytes
 	}
-	if chunkBytes > snapshot.MaxChunkBytes {
-		chunkBytes = snapshot.MaxChunkBytes
+	if chunkBytes > wire.DefaultMaxSnapshotChunkBytes {
+		chunkBytes = wire.DefaultMaxSnapshotChunkBytes
 	}
 
 	st, err := n.Status(ctx)
@@ -394,6 +378,9 @@ func (n *Node) SendSnapshotToPeer(ctx context.Context, targetPeer string, chunkB
 }
 
 func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundRequest) (transport.OutboundReply, error) {
+	if n.cfg.SnapshotCoord == nil {
+		return transport.OutboundReply{Status: wire.StatusUnsupportedCapability}, nil
+	}
 	if req.Payload.SnapshotReq == nil {
 		return transport.OutboundReply{}, model.NewError(model.ErrInvalidCommand, model.CategoryValidation, "payload", "missing SnapshotReq")
 	}
@@ -437,9 +424,7 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	}
 	if tc.steppedDown {
 		// Higher term arrived: discard any stale staging stream from older term.
-		if _, stTerm, _, active := n.staging.ActiveTransfer(); active && stTerm < tc.hs.CurrentTerm {
-			n.staging.Abort()
-		}
+		n.cfg.SnapshotCoord.AbortStagingIfOlderTerm(tc.hs.CurrentTerm)
 	}
 
 	// Check idempotent already-installed proof or conservative eligibility before staging/finalizing.
@@ -486,33 +471,23 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	if len(clusterID) == 0 {
 		clusterID = n.cfg.Cluster.ClusterID[:]
 	}
-	sk := snapshot.StagingKey{
-		ClusterID:   clusterID,
-		Sender:      req.SourceNodeID,
-		Destination: n.cfg.LocalNodeID,
-		Incarnation: n.cfg.Incarnation,
-		Term:        tc.hs.CurrentTerm,
-		TransferID:  snapReq.TransferID,
-		LastIndex:   snapReq.LastIncludedIndex,
-		LastTerm:    snapReq.LastIncludedTerm,
-		TotalBytes:  snapReq.TotalBytes,
-		ImageSHA256: snapReq.ImageSHA256,
-	}
-	cres, serr := n.staging.AcceptChunk(sk, snapReq)
-	if serr != nil || cres.Status == snapshot.ChunkRejected {
+	nextOff, complete, stagedPath, rejected, serr := n.cfg.SnapshotCoord.AcceptChunk(
+		clusterID, req.SourceNodeID, n.cfg.LocalNodeID, n.cfg.Incarnation, tc.hs.CurrentTerm, snapReq,
+	)
+	if serr != nil || rejected {
 		resp := wire.InstallSnapshotResponse{
 			Term:               tc.hs.CurrentTerm,
 			TransferID:         snapReq.TransferID,
-			NextExpectedOffset: cres.NextExpectedOffset,
+			NextExpectedOffset: nextOff,
 			Receipt:            wire.ReceiptRejected,
 		}
 		return transport.OutboundReply{Status: wire.StatusOK, Payload: wire.Payload{SnapshotResp: &resp}}, nil
 	}
-	if !cres.Complete {
+	if !complete {
 		resp := wire.InstallSnapshotResponse{
 			Term:               tc.hs.CurrentTerm,
 			TransferID:         snapReq.TransferID,
-			NextExpectedOffset: cres.NextExpectedOffset,
+			NextExpectedOffset: nextOff,
 			Receipt:            wire.ReceiptStaged,
 		}
 		return transport.OutboundReply{Status: wire.StatusOK, Payload: wire.Payload{SnapshotResp: &resp}}, nil
@@ -523,24 +498,11 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	wantIdx := snapReq.LastIncludedIndex
 	wantTerm := snapReq.LastIncludedTerm
 	wantSHA := snapReq.ImageSHA256
-	f, ferr := os.Open(cres.TempPath)
-	if ferr != nil {
-		n.staging.Abort()
-		return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
-	}
-	dec, derr := snapshot.DecodeAndBuild(f, snapshot.DecodeOptions{
-		ExpectedClusterID:      clusterID,
-		ExpectedVoterSetDigest: n.store.VoterSetDigest(),
-		ExpectedWireSHA256:     &wantSHA,
-		ExpectedBoundary:       &wantIdx,
-		ExpectedTerm:           &wantTerm,
-		MaxImageBytes:          n.cfg.MaxImageBytes,
-		MaxDecodedRootBytes:    n.cfg.MaxDecodedRootBytes,
-		Limits:                 n.cfg.Cluster.Limits,
-	})
-	_ = f.Close()
+	prep, derr := n.cfg.SnapshotCoord.DecodeAndValidate(
+		stagedPath, clusterID, n.store.VoterSetDigest(), wantIdx, wantTerm, wantSHA,
+	)
 	if derr != nil {
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		n.submitControl(func(o *ownerRuntime) {
 			var eff Effects
 			o.eng.emitDiag(&eff, o.node.nowMS(), DiagSnapshotRejected, wantTerm, wantIdx, req.SourceNodeID, "", derr.Error())
@@ -554,10 +516,10 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 		return transport.OutboundReply{Status: wire.StatusOK, Payload: wire.Payload{SnapshotResp: &resp}}, nil
 	}
 
-	// Quiesce consumer worker cleanly so no apply races with InstallSnapshotPair / ResetToSnapshot.
+	// Quiesce consumer worker cleanly so no apply races with InstallSnapshotPair / root publish.
 	if n.cfg.Consumer != nil {
 		if qerr := n.quiesceConsumer(ctx); qerr != nil {
-			n.staging.Abort()
+			n.cfg.SnapshotCoord.AbortAllStaging()
 			return transport.OutboundReply{Status: wire.StatusShuttingDown}, nil
 		}
 		defer n.resumeConsumer()
@@ -581,18 +543,18 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 		o.processEffects(eff)
 		fcCh <- finalCheck{ok: el, already: al, commit: o.eng.commitIndex, term: curHS.CurrentTerm}
 	}) {
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		return transport.OutboundReply{Status: wire.StatusShuttingDown}, nil
 	}
 	var fc finalCheck
 	select {
 	case fc = <-fcCh:
 	case <-n.stopCtx.Done():
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		return transport.OutboundReply{Status: wire.StatusShuttingDown}, nil
 	}
 	if fc.already {
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		resp := wire.InstallSnapshotResponse{
 			Term:               fc.term,
 			TransferID:         snapReq.TransferID,
@@ -602,7 +564,7 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 		return transport.OutboundReply{Status: wire.StatusOK, Payload: wire.Payload{SnapshotResp: &resp}}, nil
 	}
 	if !fc.ok {
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		resp := wire.InstallSnapshotResponse{
 			Term:       fc.term,
 			TransferID: snapReq.TransferID,
@@ -614,10 +576,10 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	// Promote verified staging file into immutable raft-snapshot-<gen>.bin.
 	gen, finalSnapPath, gerr := n.store.NextSnapshotGeneration()
 	if gerr != nil {
-		n.staging.Abort()
+		n.cfg.SnapshotCoord.AbortAllStaging()
 		return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
 	}
-	if perr := n.staging.PromoteComplete(snapReq.TransferID, finalSnapPath); perr != nil {
+	if perr := n.cfg.SnapshotCoord.PromoteComplete(snapReq.TransferID, finalSnapPath); perr != nil {
 		return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
 	}
 
@@ -625,8 +587,8 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 		Generation: gen,
 		Index:      wantIdx,
 		Term:       wantTerm,
-		Length:     dec.Summary.TotalImageLength,
-		SHA256:     dec.Summary.WireImageSHA256,
+		Length:     prep.TotalBytes(),
+		SHA256:     prep.WireSHA256(),
 	}
 	if _, _, ierr := n.store.InstallSnapshotPair(snapMeta, fc.commit, n.cfg.BeforeSnapshotManifestRename); ierr != nil {
 		return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
@@ -637,15 +599,13 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	}
 
 	// Publish decoded root atomically BEFORE acknowledging ReceiptInstalled.
-	if n.cfg.OnSnapshotInstalled != nil {
-		if rerr := n.cfg.OnSnapshotInstalled(dec.Root, dec.Sessions, wantIdx, wantTerm); rerr != nil {
-			n.submitControl(func(o *ownerRuntime) {
-				var eff Effects
-				o.eng.failClosedLocked(o.node.nowMS(), "failed publishing installed snapshot root", rerr, &eff)
-				o.processEffects(eff)
-			})
-			return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
-		}
+	if rerr := prep.Publish(); rerr != nil {
+		n.submitControl(func(o *ownerRuntime) {
+			var eff Effects
+			o.eng.failClosedLocked(o.node.nowMS(), "failed publishing installed snapshot root", rerr, &eff)
+			o.processEffects(eff)
+		})
+		return transport.OutboundReply{Status: wire.StatusInternalFailure}, nil
 	}
 
 	newBase := n.store.BasePos()
@@ -673,6 +633,3 @@ func (n *Node) handleInstallSnapshot(ctx context.Context, req transport.InboundR
 	}
 	return transport.OutboundReply{Status: wire.StatusOK, Payload: wire.Payload{SnapshotResp: &resp}}, nil
 }
-
-// Unused import guard for filepath in case future diagnostics log base names.
-var _ = filepath.Base

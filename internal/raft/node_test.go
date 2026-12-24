@@ -185,7 +185,7 @@ func TestNodeLifecycleElectionProposeAndProbe(t *testing.T) {
 	if err != nil || probeReply.Status != wire.StatusOK || string(probeReply.Payload.ProbeResp.Challenge) != "ping" {
 		t.Fatalf("Probe reply mismatch: %+v err=%v", probeReply, err)
 	}
-	// Phase 10: malformed/empty InstallSnapshot returns StatusOK with ReceiptRejected without perturbing term.
+	// Bare consensus Node without SnapshotCoord returns StatusUnsupportedCapability without perturbing term.
 	snapReply, err := nodes[1].node.HandlePeerRequest(context.Background(), transport.InboundRequest{
 		SourceNodeID:  nodes[0].id,
 		ClusterID:     cfg.ClusterID,
@@ -194,8 +194,8 @@ func TestNodeLifecycleElectionProposeAndProbe(t *testing.T) {
 		AttemptSeq:    2,
 		Payload:       wire.Payload{SnapshotReq: &wire.InstallSnapshotRequest{LeaderTerm: 1, LastIncludedIndex: 1, LastIncludedTerm: 1}},
 	})
-	if err != nil || snapReply.Status != wire.StatusOK || snapReply.Payload.SnapshotResp == nil || snapReply.Payload.SnapshotResp.Receipt != wire.ReceiptRejected {
-		t.Fatalf("InstallSnapshot reply = %+v err=%v, want OK/ReceiptRejected", snapReply, err)
+	if err != nil || snapReply.Status != wire.StatusUnsupportedCapability {
+		t.Fatalf("InstallSnapshot reply = %+v err=%v, want UNSUPPORTED_CAPABILITY when SnapshotCoord unset", snapReply, err)
 	}
 	stAfter, _ := nodes[1].node.Status(context.Background())
 	if stAfter.CurrentTerm != stBefore.CurrentTerm {

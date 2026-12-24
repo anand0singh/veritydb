@@ -427,7 +427,7 @@ func handleControlReq(
 			timeout = time.Duration(r.TimeoutMS) * time.Millisecond
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		meta, sum, err := cr.Node().CaptureLocalCheckpoint(ctx)
+		meta, err := cr.Node().CaptureLocalCheckpoint(ctx)
 		cancel()
 		if err != nil {
 			code, _ := model.ErrorCodeOf(err)
@@ -443,8 +443,6 @@ func handleControlReq(
 				"term":       protocol.Uint64String(meta.Term),
 				"length":     protocol.Uint64String(meta.Length),
 				"sha256":     hex.EncodeToString(meta.SHA256[:]),
-				"sessions":   protocol.Uint64String(sum.SessionCount),
-				"accepted":   protocol.Uint64String(sum.AcceptedRecordCount),
 			},
 		}
 
