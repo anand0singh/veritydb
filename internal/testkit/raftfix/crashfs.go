@@ -29,6 +29,7 @@ type ControlRequest struct {
 	Point      string `json:"point,omitempty"` // before_log_sync_partial, before_log_sync, after_log_sync, after_hs_sync; or before_publish, after_publish_before_ack, before_response_write, before_snap_manifest_rename, before_snap_publish
 	TargetPeer string `json:"target_peer,omitempty"`
 	ChunkBytes int    `json:"chunk_bytes,omitempty"`
+	Reclaim    bool   `json:"reclaim,omitempty"`
 }
 
 // ControlResponse defines one JSON reply emitted on verityraftfixd stdout.

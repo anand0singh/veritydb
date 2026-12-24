@@ -651,3 +651,16 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P10-INT-06** | Mixed checkpoints full cluster restart convergence | `TestP10INT06_MixedCheckpointsFullRestart` |
 | **P10-INT-09** | Ten recovery trials from checkpointed cluster | `TestP10INT09_TenRecoveryTrials` |
 | **P10-INT-10** | Final Phase 10 release-gate audit | `scripts/phase10/main.go`, `TestRequirementsRegistryConsistency` |
+| **COMPACT-01** | Atomic generation manifest compaction (`VDBRMF02` / `VDBRLG01`) | `TestP11LOG01_BaseAwareLookupRangeAndErrors`, `TestP11DUR05_06_07_08_PinProtectionReclamationOrphansAndCorruptFailClosed`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P11-INV-01** | Compaction target strictly equals selected committed/applied `S` | `TestP11LOG01_BaseAwareLookupRangeAndErrors`, `TestP11LOG04_05_ExactSuffixHeaderOnlyAndSubsequentAppend` |
+| **P11-INV-02** | Exact uncommitted suffix preservation and header-only base | `TestP11LOG04_05_ExactSuffixHeaderOnlyAndSubsequentAppend` |
+| **P11-INV-03** | Optimistic `mutationRev` revalidation rejects concurrent append/conflict/supersession | `TestP11LOG06_07_08_ConcurrentAppendConflictAndSupersession` |
+| **P11-INV-04** | Reference-counted pin protection and restricted orphan reclamation | `TestP11DUR05_06_07_08_PinProtectionReclamationOrphansAndCorruptFailClosed` |
+| **P11-INV-05** | Corrupt or missing selected snapshot/log fails closed without fallback | `TestP11DUR05_06_07_08_PinProtectionReclamationOrphansAndCorruptFailClosed` |
+| **P11-INV-06** | Automatic snapshot fallback when `prevIndex < BaseIndex` without match fabrication | `TestP11RFT04_06_07_AutoSnapshotBranchAndCompactionNoMatchFabrication`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P11-INV-07** | Conservative policy thresholds, cadence, backoff, and disabled safety | `TestP11POL01_02_03_04_ThresholdsClockBackoffAndDisabled` |
+| **P11-INT-01** | Automatic offline-follower compaction, reclamation, catch-up, and successor replay | `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P11-INT-02** | Compacted node restart with only authoritative files and historical reads `< B` | `TestP11INT02_CompactedRestartOnlyAuthoritativeFiles` |
+| **P11-INT-04** | Kill after compaction manifest sync before publish recovers new base | `TestP11INT04_KillAfterCompactionManifestSyncBeforePublish` |
+| **P11-INT-09** | Ten leader-kill recovery trials on compacted cluster | `TestP11INT09_TenCompactedRecoveryTrials` |
+| **P11-INT-10** | Final Phase 11 release-gate audit | `scripts/phase11/main.go`, `TestRequirementsRegistryConsistency` |

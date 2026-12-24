@@ -170,6 +170,9 @@ func main() {
 		BeforeSnapshotPublish: func() {
 			pauseState.maybePause("before_snap_publish", 0)
 		},
+		CompactionHook: func(stage string) {
+			pauseState.maybePause(stage, 0)
+		},
 	}
 	if *rsmMode {
 		opts.EnableStateMachine = true
@@ -484,6 +487,46 @@ func handleControlReq(
 	case "arm_snap_pause":
 		pauseState.arm(r.Point, r.Index)
 		return raftfix.ControlResponse{ID: r.ID, OK: true}
+
+	case "arm_compact_pause":
+		pauseState.arm(r.Point, r.Index)
+		return raftfix.ControlResponse{ID: r.ID, OK: true}
+
+	case "compact":
+		if cr.Compaction() == nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: "compaction requires -rsm mode"}
+		}
+		timeout := 10 * time.Second
+		if r.TimeoutMS > 0 {
+			timeout = time.Duration(r.TimeoutMS) * time.Millisecond
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		res := cr.Compaction().CompactNow(ctx, r.Reclaim)
+		cancel()
+		ok := res.Status == "SELECTED" || res.Status == "RECLAIMED" || res.Status == "RECLAMATION_PENDING" || res.Status == "NOTHING_ELIGIBLE"
+		return raftfix.ControlResponse{
+			ID:      r.ID,
+			OK:      ok,
+			Outcome: string(res.Status),
+			Error:   res.Error,
+			Result:  res,
+		}
+
+	case "reclaim":
+		rres, rerr := cr.Store().ReclaimRetiredGenerations()
+		if rerr != nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: rerr.Error(), Result: rres}
+		}
+		return raftfix.ControlResponse{ID: r.ID, OK: true, Result: rres}
+
+	case "storage_metrics":
+		return raftfix.ControlResponse{ID: r.ID, OK: true, Result: cr.Store().GetStorageMetrics()}
+
+	case "compact_counters":
+		if cr.Compaction() == nil {
+			return raftfix.ControlResponse{ID: r.ID, OK: false, Error: "compaction requires -rsm mode"}
+		}
+		return raftfix.ControlResponse{ID: r.ID, OK: true, Result: cr.Compaction().Counters()}
 
 	case "diag_events":
 		return raftfix.ControlResponse{ID: r.ID, OK: true, Result: rec.snapshot()}

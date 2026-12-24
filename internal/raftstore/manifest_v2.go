@@ -294,6 +294,9 @@ func (s *Store) NextSnapshotGeneration() (uint64, string, error) {
 	}
 	s.maxSeenSnapGen++
 	gen := s.maxSeenSnapGen
+	if s.reservedSnaps != nil {
+		s.reservedSnaps[gen] = true
+	}
 	return gen, filepath.Join(s.dir, SnapshotFileName(gen)), nil
 }
 
@@ -400,6 +403,7 @@ func (s *Store) SelectLocalCheckpoint(meta SnapshotMeta) error {
 		return err
 	}
 	s.manifest = newMan
+	s.mutationRev++
 	return nil
 }
 
@@ -554,6 +558,7 @@ func (s *Store) InstallSnapshotPair(snap SnapshotMeta, knownCommit uint64, befor
 	s.appendOffset = writtenLen
 	s.entries = cloneLogEntries(suffix)
 	s.retainedB = newRetainedB
+	s.mutationRev++
 	if oldF != nil {
 		_ = oldF.Close()
 	}

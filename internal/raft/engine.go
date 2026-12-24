@@ -46,6 +46,7 @@ type peerProgress struct {
 	nextIndex       uint64
 	matchIndex      uint64
 	inflight        bool
+	snapInflight    bool
 	activeAttemptID uint64
 	retryDue        uint64
 	contradicted    bool
@@ -253,6 +254,7 @@ func (e *Engine) resetElectionTimerLocked(now uint64, eff *Effects) {
 func (e *Engine) cancelLeaderAttemptsLocked() {
 	for _, p := range e.peers {
 		p.inflight = false
+		p.snapInflight = false
 		p.activeAttemptID = 0
 		p.retryDue = 0
 	}
@@ -568,6 +570,7 @@ func (e *Engine) becomeLeaderLocked(now uint64, eff *Effects) {
 		p.matchIndex = 0
 		p.nextIndex = noopIdx
 		p.inflight = false
+		p.snapInflight = false
 		p.activeAttemptID = 0
 		p.retryDue = 0
 		p.contradicted = false
@@ -763,7 +766,7 @@ func (e *Engine) HandleAppendResponse(
 	if e.role != RoleLeader || caller.Generation != e.leaderGen || req.LeaderTerm != hs.CurrentTerm {
 		return eff
 	}
-	if !p.inflight || p.activeAttemptID != attemptID || resp.Term != hs.CurrentTerm {
+	if !p.inflight || p.snapInflight || p.activeAttemptID != attemptID || resp.Term != hs.CurrentTerm {
 		return eff
 	}
 
@@ -946,8 +949,28 @@ func (e *Engine) sendAppendToPeerLocked(now uint64, p *peerProgress, eff *Effect
 	}
 	hs := e.store.HardState()
 	lastPos := e.store.LastPos()
-	if p.nextIndex <= e.basePos.Index {
-		p.nextIndex = e.basePos.Index + 1
+	if e.basePos.Index > 0 && p.nextIndex <= e.basePos.Index {
+		if p.matchIndex >= e.basePos.Index {
+			p.nextIndex = e.basePos.Index + 1
+		} else if e.cfg.AutoSnapshotEnabled {
+			if ss, ok := e.store.(SnapshotStore); ok && ss.SelectedSnapshot().HasSnapshot() {
+				e.nextAttemptID++
+				p.inflight = true
+				p.snapInflight = true
+				p.activeAttemptID = e.nextAttemptID
+				eff.SendSnapshots = append(eff.SendSnapshots, OutboundSnapshotTrigger{
+					AttemptID:  p.activeAttemptID,
+					TargetPeer: p.nodeID,
+					LeaderGen:  e.leaderGen,
+					Term:       hs.CurrentTerm,
+				})
+				e.emitDiag(eff, now, DiagAutoSnapshotTriggered, hs.CurrentTerm, e.basePos.Index, p.nodeID, "",
+					fmt.Sprintf("next=%d base=%d match=%d", p.nextIndex, e.basePos.Index, p.matchIndex))
+				return
+			}
+		} else {
+			p.nextIndex = e.basePos.Index + 1
+		}
 	}
 	if p.nextIndex > lastPos.Index+1 {
 		p.nextIndex = lastPos.Index + 1

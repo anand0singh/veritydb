@@ -15,6 +15,7 @@ import (
 
 	"veritydb/internal/config"
 	"veritydb/internal/model"
+	"veritydb/internal/raftstore"
 	"veritydb/internal/transport"
 	"veritydb/internal/transport/wire"
 	"veritydb/pkg/protocol"
@@ -37,40 +38,41 @@ type ConsensusPeerStatus struct {
 
 // ConsensusStatus exposes truthful Raft and state-machine progress without fabricating global quorum guarantees.
 type ConsensusStatus struct {
-	Incarnation               protocol.Uint64String `json:"incarnation"`
-	Healthy                   bool                  `json:"healthy"`
-	UnhealthyReason           string                `json:"unhealthy_reason,omitempty"`
-	Role                      string                `json:"role"`
-	CurrentTerm               protocol.Uint64String `json:"current_term"`
-	VotedFor                  string                `json:"voted_for,omitempty"`
-	LeaderHint                string                `json:"leader_hint,omitempty"`
-	LeaderHintTerm            protocol.Uint64String `json:"leader_hint_term,omitempty"`
-	SelectedGeneration        protocol.Uint64String `json:"selected_generation"`
-	IdentityDigest            string                `json:"identity_digest"`
-	VoterSetDigest            string                `json:"voter_set_digest"`
-	BaseIndex                 protocol.Uint64String `json:"base_index"`
-	BaseTerm                  protocol.Uint64String `json:"base_term"`
-	LastLogIndex              protocol.Uint64String `json:"last_log_index"`
-	LastLogTerm               protocol.Uint64String `json:"last_log_term"`
-	CommitIndex               protocol.Uint64String `json:"commit_index"`
-	ConsumedIndex             protocol.Uint64String `json:"consumed_index"`
-	PublishedAppliedIndex     protocol.Uint64String `json:"published_applied_index,omitempty"`
-	AppliedTerm               protocol.Uint64String `json:"applied_term,omitempty"`
-	CurrentTermNoopIndex      protocol.Uint64String `json:"current_term_noop_index,omitempty"`
-	RecoveryTargetIndex       protocol.Uint64String `json:"recovery_target_index,omitempty"`
-	CurrentTermEntryCommitted bool                  `json:"current_term_entry_committed"`
-	LocalReadReady            bool                  `json:"local_read_ready"`
-	LeaderAdmissionReady      bool                  `json:"leader_admission_ready"`
-	Recovering                bool                  `json:"recovering"`
-	ConsumerMode              string                `json:"consumer_mode"`
-	ConsumerFailed            bool                  `json:"consumer_failed,omitempty"`
-	LeaderGen                 protocol.Uint64String `json:"leader_gen,omitempty"`
-	ElectionGen               protocol.Uint64String `json:"election_gen,omitempty"`
-	PendingWaiters            int                   `json:"pending_waiters"`
-	SnapshotGeneration        protocol.Uint64String `json:"snapshot_generation,omitempty"`
-	SnapshotIndex             protocol.Uint64String `json:"snapshot_index,omitempty"`
-	SnapshotTerm              protocol.Uint64String `json:"snapshot_term,omitempty"`
-	Peers                     []ConsensusPeerStatus `json:"peers,omitempty"`
+	Incarnation               protocol.Uint64String     `json:"incarnation"`
+	Healthy                   bool                      `json:"healthy"`
+	UnhealthyReason           string                    `json:"unhealthy_reason,omitempty"`
+	Role                      string                    `json:"role"`
+	CurrentTerm               protocol.Uint64String     `json:"current_term"`
+	VotedFor                  string                    `json:"voted_for,omitempty"`
+	LeaderHint                string                    `json:"leader_hint,omitempty"`
+	LeaderHintTerm            protocol.Uint64String     `json:"leader_hint_term,omitempty"`
+	SelectedGeneration        protocol.Uint64String     `json:"selected_generation"`
+	IdentityDigest            string                    `json:"identity_digest"`
+	VoterSetDigest            string                    `json:"voter_set_digest"`
+	BaseIndex                 protocol.Uint64String     `json:"base_index"`
+	BaseTerm                  protocol.Uint64String     `json:"base_term"`
+	LastLogIndex              protocol.Uint64String     `json:"last_log_index"`
+	LastLogTerm               protocol.Uint64String     `json:"last_log_term"`
+	CommitIndex               protocol.Uint64String     `json:"commit_index"`
+	ConsumedIndex             protocol.Uint64String     `json:"consumed_index"`
+	PublishedAppliedIndex     protocol.Uint64String     `json:"published_applied_index,omitempty"`
+	AppliedTerm               protocol.Uint64String     `json:"applied_term,omitempty"`
+	CurrentTermNoopIndex      protocol.Uint64String     `json:"current_term_noop_index,omitempty"`
+	RecoveryTargetIndex       protocol.Uint64String     `json:"recovery_target_index,omitempty"`
+	CurrentTermEntryCommitted bool                      `json:"current_term_entry_committed"`
+	LocalReadReady            bool                      `json:"local_read_ready"`
+	LeaderAdmissionReady      bool                      `json:"leader_admission_ready"`
+	Recovering                bool                      `json:"recovering"`
+	ConsumerMode              string                    `json:"consumer_mode"`
+	ConsumerFailed            bool                      `json:"consumer_failed,omitempty"`
+	LeaderGen                 protocol.Uint64String     `json:"leader_gen,omitempty"`
+	ElectionGen               protocol.Uint64String     `json:"election_gen,omitempty"`
+	PendingWaiters            int                       `json:"pending_waiters"`
+	SnapshotGeneration        protocol.Uint64String     `json:"snapshot_generation,omitempty"`
+	SnapshotIndex             protocol.Uint64String     `json:"snapshot_index,omitempty"`
+	SnapshotTerm              protocol.Uint64String     `json:"snapshot_term,omitempty"`
+	Storage                   *raftstore.StorageMetrics `json:"storage,omitempty"`
+	Peers                     []ConsensusPeerStatus     `json:"peers,omitempty"`
 }
 
 // ClientStatus exposes truthful node capability and local readiness without exposing user payloads or filesystem paths.

@@ -57,6 +57,7 @@ type NodeConfig struct {
 	OnAppliedBoundary            func(incarnation, boundary uint64)
 	ClusterID                    []byte
 	SnapshotChunkBytes           int
+	AutoSnapshotEnabled          bool
 	SnapshotCoord                SnapshotCoordinator
 	BeforeSnapshotManifestRename func()
 	BeforeSnapshotPublish        func()
@@ -268,6 +269,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		AllowNoConsumer:          cfg.AllowNoConsumer,
 		ResolveWaitersOnApply:    cfg.ResolveWaitersOnApply,
 		RequireLeaderNoopApplied: cfg.RequireLeaderNoopApplied,
+		AutoSnapshotEnabled:      cfg.AutoSnapshotEnabled,
 	}
 	startAt := time.Now()
 	eng, initEff, err := NewEngine(1, engCfg, cfg.Store)
@@ -617,6 +619,37 @@ func (o *ownerRuntime) processEffects(eff Effects) {
 		satEff.SendRPCs = nil
 		o.processEffects(satEff)
 	}
+	for _, trig := range eff.SendSnapshots {
+		o.dispatchAutoSnapshot(trig)
+	}
+}
+
+func (o *ownerRuntime) dispatchAutoSnapshot(trig OutboundSnapshotTrigger) {
+	if o.stopCtx.Err() != nil {
+		return
+	}
+	select {
+	case o.rpcSem <- struct{}{}:
+	default:
+		clearEff := o.eng.ClearSnapshotAttempt(o.node.nowMS(), trig.TargetPeer, trig.AttemptID, trig.LeaderGen, errOutboundRPCSaturated)
+		clearEff.SendSnapshots = nil
+		o.processEffects(clearEff)
+		return
+	}
+	o.rpcWG.Add(1)
+	go func(t OutboundSnapshotTrigger) {
+		defer func() {
+			<-o.rpcSem
+			o.rpcWG.Done()
+		}()
+		ctx, cancel := context.WithTimeout(o.stopCtx, 15*time.Second)
+		_, err := o.node.SendSnapshotToPeer(ctx, t.TargetPeer, o.node.cfg.SnapshotChunkBytes)
+		cancel()
+		o.node.submitControl(func(inner *ownerRuntime) {
+			eff := inner.eng.ClearSnapshotAttempt(inner.node.nowMS(), t.TargetPeer, t.AttemptID, t.LeaderGen, err)
+			inner.processEffects(eff)
+		})
+	}(trig)
 }
 
 func (o *ownerRuntime) applyRPCResult(now uint64, r OutboundRPC, res transport.CallResult, err error) Effects {

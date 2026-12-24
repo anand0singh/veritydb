@@ -51,6 +51,12 @@ type SnapshotStore interface {
 	InstallSnapshotPair(snap raftstore.SnapshotMeta, knownCommit uint64, beforeManifestRename func()) (retainedSuffix int, discardedSuffix int, err error)
 }
 
+// SnapshotPinStore is optionally implemented by *raftstore.Store so outbound
+// snapshot transfers hold an immutable pin protecting the image from reclamation.
+type SnapshotPinStore interface {
+	PinSelectedSnapshot() (*raftstore.SnapshotHandle, error)
+}
+
 // PreparedSnapshot is an opaque validated snapshot handle produced by SnapshotCoordinator
 // and published atomically by the host runtime strictly before ReceiptInstalled.
 type PreparedSnapshot interface {
@@ -88,6 +94,7 @@ type EngineConfig struct {
 	AllowNoConsumer          bool   // If true, consensus commits without halting when no consumer is attached.
 	ResolveWaitersOnApply    bool   // If true (Phase 07 RSM), resolve waiters in AckCommit after application completes.
 	RequireLeaderNoopApplied bool   // If true (Phase 07 RSM), require current-term no-op committed & applied before admitting proposals.
+	AutoSnapshotEnabled      bool   // If true (Phase 11), automatically trigger InstallSnapshot when prevIndex < BaseIndex.
 }
 
 // AttemptKey uniquely identifies an active outbound peer RPC within one node incarnation.
@@ -285,6 +292,8 @@ const (
 	DiagSnapshotCaptured      DiagEventKind = "snapshot_captured"
 	DiagSnapshotInstalled     DiagEventKind = "snapshot_installed"
 	DiagSnapshotRejected      DiagEventKind = "snapshot_rejected"
+	DiagCompacted             DiagEventKind = "log_compacted"
+	DiagAutoSnapshotTriggered DiagEventKind = "auto_snapshot_triggered"
 )
 
 // DiagEvent captures bounded structural metadata (never raw command secrets or balances).
@@ -301,9 +310,18 @@ type DiagEvent struct {
 	Detail      string        `json:"detail,omitempty"`
 }
 
+// OutboundSnapshotTrigger requests the Node runtime to launch an async snapshot catch-up transfer.
+type OutboundSnapshotTrigger struct {
+	AttemptID  uint64
+	TargetPeer string
+	LeaderGen  uint64
+	Term       uint64
+}
+
 // Effects holds all side effects produced by a single Engine transition after persistence succeeds.
 type Effects struct {
 	SendRPCs         []OutboundRPC
+	SendSnapshots    []OutboundSnapshotTrigger
 	CancelElection   []AttemptKey
 	CancelLeader     bool
 	NewElectionTimer *TimerSchedule

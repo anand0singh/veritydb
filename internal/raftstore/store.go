@@ -26,9 +26,10 @@ const (
 
 // Options configures optional filesystem and retention caps for Store.
 type Options struct {
-	FS                 fsutil.FS
-	MaxRetainedEntries int
-	MaxRetainedBytes   int64
+	FS                   fsutil.FS
+	MaxRetainedEntries   int
+	MaxRetainedBytes     int64
+	EnableStartupCleanup bool
 }
 
 func (o Options) normalized() (fsutil.FS, int, int64) {
@@ -109,6 +110,16 @@ type Store struct {
 	tempSeq        uint64
 	maxEntries     int
 	maxBytes       int64
+	mutationRev    uint64
+
+	logPins        map[uint64]int
+	snapPins       map[uint64]int
+	reservedLogs   map[uint64]bool
+	reservedSnaps  map[uint64]bool
+	reclaimedBytes uint64
+	reclaimedFiles uint64
+	reclaimPending bool
+	lastCleanupErr string
 
 	healthy   bool
 	closed    bool
@@ -278,6 +289,10 @@ func Init(dir string, cfg config.ClusterConfig, localNodeID string, opts Options
 		maxSeenGen:     gen,
 		maxEntries:     maxEnt,
 		maxBytes:       maxB,
+		logPins:        make(map[uint64]int),
+		snapPins:       make(map[uint64]int),
+		reservedLogs:   make(map[uint64]bool),
+		reservedSnaps:  make(map[uint64]bool),
 		healthy:        true,
 	}, nil
 }
@@ -602,7 +617,7 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 
 	closeLog = false
 	releaseLock = false
-	return &Store{
+	st := &Store{
 		dir:            cleanDir,
 		fs:             fsys,
 		lock:           lockHandle,
@@ -622,8 +637,17 @@ func openInternalWithMode(dir string, cfg config.ClusterConfig, localNodeID stri
 		maxSeenSnapGen: maxSnapGen,
 		maxEntries:     maxEnt,
 		maxBytes:       maxB,
+		logPins:        make(map[uint64]int),
+		snapPins:       make(map[uint64]int),
+		reservedLogs:   make(map[uint64]bool),
+		reservedSnaps:  make(map[uint64]bool),
 		healthy:        true,
-	}, rep, nil
+	}
+	if !readOnly && opts.EnableStartupCleanup && (len(orphans) > 0 || len(orphanSnaps) > 0 || rep.LeftoverTempFileSeen) {
+		// Directory durability barrier already ran above during Open; reclaim only approved canonical orphans.
+		_, _ = st.ReclaimRetiredGenerations()
+	}
+	return st, rep, nil
 }
 
 func voterMap(cfg config.ClusterConfig) map[string]bool {
@@ -843,6 +867,7 @@ func (s *Store) AppendEntries(entries []wire.LogEntry) error {
 
 	s.appendOffset += int64(len(raw))
 	s.retainedB += addBytes
+	s.mutationRev++
 	for _, e := range entries {
 		s.entries = append(s.entries, wire.LogEntry{
 			Index:   e.Index,
@@ -1008,6 +1033,7 @@ func (s *Store) ReplaceSuffix(conflictIndex uint64, entries []wire.LogEntry) err
 	s.appendOffset = endOff
 	s.entries = combined
 	s.retainedB = newRetainedB
+	s.mutationRev++
 	if oldF != nil {
 		_ = oldF.Close()
 	}

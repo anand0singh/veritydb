@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"veritydb/internal/compaction"
 	"veritydb/internal/config"
 	"veritydb/internal/fsutil"
 	"veritydb/internal/model"
@@ -86,6 +87,10 @@ type ConsensusOptions struct {
 	SnapshotChunkBytes           int
 	BeforeSnapshotManifestRename func()
 	BeforeSnapshotPublish        func()
+	EnableStartupCleanup         bool
+	DisableAutoSnapshot          bool
+	CompactionPolicy             *compaction.Policy
+	CompactionHook               func(stage string)
 }
 
 // ResponseWriteEvent instruments client response writes without exposing user payload values.
@@ -184,6 +189,7 @@ type ConsensusRuntime struct {
 	cons     *raft.TranscriptConsumer
 	sm       *statemachine.Machine
 	readSvc  *readsvc.Service
+	compact  *compaction.Coordinator
 	notifier atomic.Pointer[readsvc.VersionNotifier]
 
 	waitTimeout          time.Duration
@@ -214,9 +220,10 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 		dataDir = m.DataDir
 	}
 	st, rep, err := raftstore.Open(dataDir, cfg, localNodeID, raftstore.Options{
-		FS:                 opts.FS,
-		MaxRetainedEntries: opts.MaxRetainedEntries,
-		MaxRetainedBytes:   opts.MaxRetainedBytes,
+		FS:                   opts.FS,
+		MaxRetainedEntries:   opts.MaxRetainedEntries,
+		MaxRetainedBytes:     opts.MaxRetainedBytes,
+		EnableStartupCleanup: opts.EnableStartupCleanup,
 	})
 	if err != nil {
 		return nil, err
@@ -448,6 +455,7 @@ func (c *ConsensusRuntime) Start() error {
 		EventSink:                    c.opts.EventSink,
 		ClusterID:                    c.cfg.ClusterID[:],
 		SnapshotChunkBytes:           c.opts.SnapshotChunkBytes,
+		AutoSnapshotEnabled:          c.opts.EnableStateMachine && !c.opts.DisableAutoSnapshot,
 		SnapshotCoord:                snapCoord,
 		BeforeSnapshotManifestRename: c.opts.BeforeSnapshotManifestRename,
 		BeforeSnapshotPublish:        c.opts.BeforeSnapshotPublish,
@@ -490,6 +498,30 @@ func (c *ConsensusRuntime) Start() error {
 		}
 		c.readSvc = svc
 		c.notifier.Store(svc.Notifier())
+		pol := compaction.Policy{Enabled: false, AutoReclaim: true}
+		if c.opts.CompactionPolicy != nil {
+			pol = *c.opts.CompactionPolicy
+		}
+		c.compact = compaction.NewCoordinator(pol, compaction.Dependencies{
+			Store: c.store,
+			ConfirmedApplied: func() uint64 {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				es, err := node.Status(ctx)
+				if err != nil {
+					return 0
+				}
+				return es.ConsumedIndex
+			},
+			CaptureIfNeeded: func(ctx context.Context) error {
+				_, err := node.CaptureLocalCheckpoint(ctx)
+				return err
+			},
+			OnBaseAdvanced: func(ctx context.Context, newBase, newLast raftstore.LogPos, oldGen, newGen uint64) error {
+				return node.AdvanceBaseAfterCompaction(ctx, newBase, newLast, oldGen, newGen)
+			},
+			Hook: c.opts.CompactionHook,
+		})
 	}
 	c.node = node
 	c.delegate.target.Store(node)
@@ -605,13 +637,14 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			"reads-local-v2",
 			"recovery-snapshots-vdbsnp01-v1",
 			"install-snapshot-v1",
+			"log-compaction-v1",
+			"generation-reclamation-v1",
 			"health-live",
 			"health-transport-ready",
 			"health-ready-local-eligibility",
 			"status",
 		}
 		st.UnsupportedCapabilities = []string{
-			"log-compaction (Phase 11)",
 			"cluster-launcher-and-session-sdk (Phase 12)",
 		}
 	} else {
@@ -630,7 +663,6 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		st.UnsupportedCapabilities = []string{
 			"transactions (Phase 07 - use verityd serve)",
 			"replicated-state-machine (Phase 07 - use verityd serve)",
-			"log-compaction (Phase 11)",
 		}
 	}
 
@@ -684,6 +716,7 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 	if c.readSvc != nil && engSt.Healthy && !engSt.ConsumerFailed && engSt.LeaderAdmissionReady && fatalErr == nil && !c.stopping.Load() {
 		st.StrongReadReady = true
 	}
+	sm := store.GetStorageMetrics()
 	st.Consensus = &ConsensusStatus{
 		Incarnation:               protocol.Uint64String(engSt.Incarnation),
 		Healthy:                   engSt.Healthy && !engSt.ConsumerFailed,
@@ -718,6 +751,7 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 		SnapshotGeneration:        protocol.Uint64String(engSt.SnapshotGeneration),
 		SnapshotIndex:             protocol.Uint64String(engSt.SnapshotIndex),
 		SnapshotTerm:              protocol.Uint64String(engSt.SnapshotTerm),
+		Storage:                   &sm,
 		Peers:                     peers,
 	}
 	return st
@@ -737,6 +771,7 @@ func (c *ConsensusRuntime) Store() *raftstore.Store {
 }
 func (c *ConsensusRuntime) Machine() *statemachine.Machine           { return c.sm }
 func (c *ConsensusRuntime) ReadService() *readsvc.Service            { return c.readSvc }
+func (c *ConsensusRuntime) Compaction() *compaction.Coordinator      { return c.compact }
 func (c *ConsensusRuntime) Transcript() *raft.TranscriptConsumer     { return c.cons }
 func (c *ConsensusRuntime) RecoveryReport() raftstore.RecoveryReport { return c.recovery }
 func (c *ConsensusRuntime) ClientAddr() string                       { return c.rt.ClientAddr() }

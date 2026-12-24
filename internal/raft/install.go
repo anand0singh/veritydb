@@ -200,6 +200,9 @@ func (e *Engine) HandleInstallSnapshotResponse(
 		if req.LastIncludedIndex+1 > p.nextIndex {
 			p.nextIndex = req.LastIncludedIndex + 1
 		}
+		p.inflight = false
+		p.snapInflight = false
+		p.activeAttemptID = 0
 		p.retryDue = 0
 		p.consecutiveErrs = 0
 		e.recomputeLeaderCommitLocked(now, &eff)
@@ -208,8 +211,62 @@ func (e *Engine) HandleInstallSnapshotResponse(
 		}
 		return eff
 	default:
+		p.inflight = false
+		p.snapInflight = false
+		p.activeAttemptID = 0
 		p.retryDue = checkedAddUint64(now, e.cfg.RetryTicks)
 		return eff
+	}
+}
+
+// AdvanceBaseAfterCompaction updates only the Engine's physical base position after a durable
+// local compaction selection. It NEVER modifies commitIndex, consumedIndex, selfMatch,
+// hard state, remote matchIndex values, or localReadReady.
+func (e *Engine) AdvanceBaseAfterCompaction(now uint64, newBase, newLastPos raftstore.LogPos, oldGen, newGen uint64) Effects {
+	var eff Effects
+	if newBase.Index > e.basePos.Index {
+		e.basePos = newBase
+	}
+	e.emitDiag(&eff, now, DiagCompacted, newBase.Term, newBase.Index, "", "",
+		fmt.Sprintf("old_gen=%d new_gen=%d last=%d", oldGen, newGen, newLastPos.Index))
+	return eff
+}
+
+// ClearSnapshotAttempt releases an auto-triggered snapshot transfer slot cleanly after completion or error.
+func (e *Engine) ClearSnapshotAttempt(now uint64, peerID string, attemptID, leaderGen uint64, opErr error) Effects {
+	var eff Effects
+	p, ok := e.peers[peerID]
+	if !ok || leaderGen != e.leaderGen || !p.snapInflight || p.activeAttemptID != attemptID {
+		return eff
+	}
+	p.inflight = false
+	p.snapInflight = false
+	p.activeAttemptID = 0
+	if opErr != nil {
+		p.consecutiveErrs++
+		p.retryDue = checkedAddUint64(now, e.cfg.RetryTicks)
+	}
+	return eff
+}
+
+// AdvanceBaseAfterCompaction notifies the running single-owner Raft Node that a durable
+// local compaction advanced the physical base position.
+func (n *Node) AdvanceBaseAfterCompaction(ctx context.Context, newBase, newLastPos raftstore.LogPos, oldGen, newGen uint64) error {
+	done := make(chan struct{}, 1)
+	if !n.submitControl(func(o *ownerRuntime) {
+		eff := o.eng.AdvanceBaseAfterCompaction(o.node.nowMS(), newBase, newLastPos, oldGen, newGen)
+		o.processEffects(eff)
+		done <- struct{}{}
+	}) {
+		return context.Canceled
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-n.stopCtx.Done():
+		return context.Canceled
 	}
 }
 
@@ -295,9 +352,24 @@ func (n *Node) SendSnapshotToPeer(ctx context.Context, targetPeer string, chunkB
 	leaderTerm := st.CurrentTerm
 	leaderGen := st.LeaderGen
 
-	rc, meta, err := n.store.OpenSelectedSnapshot()
-	if err != nil {
-		return SendSnapshotResult{}, err
+	var rc io.ReadCloser
+	var meta raftstore.SnapshotMeta
+	if ps, ok := interface{}(n.store).(SnapshotPinStore); ok {
+		sh, perr := ps.PinSelectedSnapshot()
+		if perr != nil {
+			return SendSnapshotResult{}, perr
+		}
+		defer func() { _ = sh.Close() }()
+		meta = sh.Meta()
+		rc, err = sh.OpenReadOnly()
+		if err != nil {
+			return SendSnapshotResult{}, err
+		}
+	} else {
+		rc, meta, err = n.store.OpenSelectedSnapshot()
+		if err != nil {
+			return SendSnapshotResult{}, err
+		}
 	}
 	defer func() { _ = rc.Close() }()
 
