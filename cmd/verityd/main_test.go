@@ -19,7 +19,8 @@ func TestVeritydCapabilitiesAndTransportStartupFailure(t *testing.T) {
 	if !strings.Contains(out.String(), "transport (transport-only)") ||
 		!strings.Contains(out.String(), "consensus run (consensus-only)") ||
 		!strings.Contains(out.String(), "serve (replicated-rsm)") ||
-		!strings.Contains(out.String(), "snapshot-installation (Phase 10)") {
+		!strings.Contains(out.String(), "health (passive)") ||
+		!strings.Contains(out.String(), "Phase 13") {
 		t.Fatalf("unexpected capabilities JSON: %s", out.String())
 	}
 

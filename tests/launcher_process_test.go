@@ -44,9 +44,16 @@ func buildPhase12Binaries(t *testing.T) (dir string, bins map[string]string) {
 	return dir, bins
 }
 
+var nextLauncherPortCursor = 24000
+
 func allocConsecutiveFreePorts(t *testing.T, count int) int {
 	t.Helper()
-	for base := 31000; base < 45000; base += 10 {
+	for attempt := 0; attempt < 500; attempt++ {
+		base := nextLauncherPortCursor
+		nextLauncherPortCursor += 20
+		if nextLauncherPortCursor > 29500 {
+			nextLauncherPortCursor = 24000
+		}
 		var lns []net.Listener
 		ok := true
 		for i := 0; i < count; i++ {
