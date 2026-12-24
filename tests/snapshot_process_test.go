@@ -338,14 +338,15 @@ func TestP10INT01_MultiChunkSnapshotInstallAndNoCompaction(t *testing.T) {
 	if !hasSnapCap {
 		t.Fatalf("missing install-snapshot-v1 capability: %+v", stCap.SupportedCapabilities)
 	}
-	hasCompactUnsup := false
+	// Phase 11 shipped log-compaction-v1; Phase 12 launcher/SDK must remain unsupported.
+	hasPhase12Unsup := false
 	for _, u := range stCap.UnsupportedCapabilities {
-		if strings.Contains(u, "log-compaction") {
-			hasCompactUnsup = true
+		if strings.Contains(u, "Phase 12") {
+			hasPhase12Unsup = true
 		}
 	}
-	if !hasCompactUnsup {
-		t.Fatalf("log-compaction (Phase 11) must remain unsupported: %+v", stCap.UnsupportedCapabilities)
+	if !hasPhase12Unsup {
+		t.Fatalf("cluster-launcher-and-session-sdk (Phase 12) must remain unsupported: %+v", stCap.UnsupportedCapabilities)
 	}
 
 	writePhase10Artifact(t, "p10_int01_summary.json", map[string]any{
