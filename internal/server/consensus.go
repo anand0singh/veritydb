@@ -17,7 +17,9 @@ import (
 	"veritydb/internal/compaction"
 	"veritydb/internal/config"
 	"veritydb/internal/fsutil"
+	"veritydb/internal/metrics"
 	"veritydb/internal/model"
+	"veritydb/internal/obs"
 	"veritydb/internal/raft"
 	"veritydb/internal/raftstore"
 	"veritydb/internal/readsvc"
@@ -91,6 +93,10 @@ type ConsensusOptions struct {
 	DisableAutoSnapshot          bool
 	CompactionPolicy             *compaction.Policy
 	CompactionHook               func(stage string)
+	// Optional Phase 13 observability (disabled when empty/nil).
+	MetricsAddr string
+	Metrics     *metrics.Registry
+	Observer    *obs.Observer
 }
 
 // ResponseWriteEvent instruments client response writes without exposing user payload values.
@@ -205,6 +211,10 @@ type ConsensusRuntime struct {
 	nodeClosed  bool
 	storeClosed bool
 	closed      bool
+
+	metricsReg *metrics.Registry
+	observer   *obs.Observer
+	opsSrv     *opsServer
 }
 
 // NewConsensusRuntime explicitly opens and validates the initialized consensus store
@@ -244,6 +254,12 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 	}
 	opts.Incarnation = inc
 	opts.DataDir = dataDir
+
+	// Initialize per-instance bounded metrics registry only when explicitly requested.
+	var reg *metrics.Registry = opts.Metrics
+	if reg == nil && opts.MetricsAddr != "" {
+		reg = metrics.NewRegistry(0)
+	}
 
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	waitTimeout := opts.ClientWaitTimeout
@@ -372,6 +388,8 @@ func NewConsensusRuntime(cfg config.ClusterConfig, localNodeID string, opts Cons
 		return nil, err
 	}
 	cr.rt = rt
+	cr.metricsReg = reg
+	cr.observer = opts.Observer
 	return cr, nil
 }
 
@@ -452,7 +470,7 @@ func (c *ConsensusRuntime) Start() error {
 		ElectionMaxMS:                c.opts.ElectionMaxMS,
 		HeartbeatMS:                  c.opts.HeartbeatMS,
 		RetryMS:                      c.opts.RetryMS,
-		EventSink:                    c.opts.EventSink,
+		EventSink:                    c.bridgeDiagEvent,
 		ClusterID:                    c.cfg.ClusterID[:],
 		SnapshotChunkBytes:           c.opts.SnapshotChunkBytes,
 		AutoSnapshotEnabled:          c.opts.EnableStateMachine && !c.opts.DisableAutoSnapshot,
@@ -532,6 +550,18 @@ func (c *ConsensusRuntime) Start() error {
 		_ = c.Shutdown(ctx)
 		cancel()
 		return err
+	}
+	if c.opts.MetricsAddr != "" && c.metricsReg != nil {
+		osrv, oerr := startOpsServer(c.opts.MetricsAddr, c.metricsReg, c.refreshScrapeGauges)
+		if oerr != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.Shutdown(ctx)
+			cancel()
+			return oerr
+		}
+		c.mu.Lock()
+		c.opsSrv = osrv
+		c.mu.Unlock()
 	}
 
 	c.mu.Lock()
@@ -641,13 +671,14 @@ func (c *ConsensusRuntime) enrichStatus(st ClientStatus) ClientStatus {
 			"generation-reclamation-v1",
 			"client-sdk-v1",
 			"cluster-launcher-v1",
+			"bounded-ndjson-observer-v1",
+			"bounded-metrics-exposition-v1",
 			"health-live",
 			"health-transport-ready",
 			"health-ready-local-eligibility",
 			"status",
 		}
 		st.UnsupportedCapabilities = []string{
-			"expanded-observability-and-fault-controls (Phase 13)",
 			"stress-campaign-and-release-freeze (Phase 14-15)",
 		}
 	} else {
@@ -854,6 +885,15 @@ func (c *ConsensusRuntime) Shutdown(ctx context.Context) error {
 		}
 	}
 
+	c.mu.Lock()
+	osrv := c.opsSrv
+	c.opsSrv = nil
+	c.mu.Unlock()
+	if osrv != nil {
+		if err := osrv.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if len(errs) == 0 && (rt == nil || rtDone) && nodeDone && (st == nil || storeDone) {
 		c.mu.Lock()
 		c.closed = true

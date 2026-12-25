@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "specification": "FTTDB-MASTER-01",
-  "phase": "12",
+  "phase": "13",
   "requirements": [
     {"id": "P01-BUILD-01", "title": "Module and package graph", "owning_phase": 1, "safety_critical": true, "tests": ["go list ./...", "go list -m all"]},
     {"id": "P01-BUILD-02", "title": "Formatting and static checks", "owning_phase": 1, "safety_critical": true, "tests": ["gofmt -l", "go vet ./..."]},
@@ -638,7 +638,19 @@
     {"id": "P12-I29", "title": "Post-ack leader kill and exact successor replay preserve one effect and version T", "owning_phase": 12, "safety_critical": true, "tests": ["TestP12INT02_AcknowledgedLeaderKillAndExactReplay"]},
     {"id": "P12-INT-03", "title": "Ten real native leader-kill to fresh-write recovery trials", "owning_phase": 12, "safety_critical": true, "tests": ["TestP12INT03_TenNativeFreshWriteRecoveryTrials"]},
     {"id": "P12-INT-10", "title": "Final Phase 12 verification runner and registry consistency", "owning_phase": 12, "safety_critical": true, "tests": ["scripts/phase12/main.go", "TestRequirementsRegistryConsistency"]},
-    {"id": "OPS-01", "title": "Distinct cluster directories and observability", "owning_phase": 13, "safety_critical": true, "tests": []},
+    {"id": "OPS-01", "title": "Distinct cluster directories and observability", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13LOG01_04_TypedGrammarAndSanitization", "TestP13LOG05_QueueSaturationAndWriterError", "TestP13LOG06_07_08_SamplingRotationAndClockSafety", "TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets", "TestP13FLT01_ReleaseBinaryHasNoFaultSurface", "TestP13FLT02_03_07_LifecycleAndIncarnationFencing", "TestP13LOG09_EVD03_04_05_AnalyzerAndNegativeControls", "TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction", "TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials", "TestP13OPS03_And_EVD06_MinorityStaleLeaderAndTelemetryModes"]},
+    {"id": "P13-INV-01", "title": "No observer authority over consensus or recovery", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13LOG05_QueueSaturationAndWriterError", "TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction"]},
+    {"id": "P13-INV-06", "title": "Passive health checks never append barriers or mutate state", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction"]},
+    {"id": "P13-INV-09", "title": "Bounded telemetry queue, record, scrape, and log retention", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13LOG05_QueueSaturationAndWriterError", "TestP13LOG06_07_08_SamplingRotationAndClockSafety"]},
+    {"id": "P13-INV-10", "title": "Redacted default telemetry without secret or value leaks", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13LOG01_04_TypedGrammarAndSanitization", "TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction"]},
+    {"id": "P13-INV-11", "title": "Finite enumerated metric dimensions under 2048 series cap", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets"]},
+    {"id": "P13-INV-18", "title": "Release binaries expose no fault-control routes or flags", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13FLT01_ReleaseBinaryHasNoFaultSurface"]},
+    {"id": "P13-INV-21", "title": "Incarnation fencing cancels stale fixture actions on restart", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13FLT02_03_07_LifecycleAndIncarnationFencing"]},
+    {"id": "P13-INV-25", "title": "Minority isolated stale leader refuses strong reads", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13OPS03_And_EVD06_MinorityStaleLeaderAndTelemetryModes"]},
+    {"id": "P13-INV-28", "title": "Evidence analyzer rejects missing, duplicate, stale, or tampered artifacts", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13LOG09_EVD03_04_05_AnalyzerAndNegativeControls"]},
+    {"id": "P13-EVD-01", "title": "Five real fresh-write recovery trials after leader exit", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials"]},
+    {"id": "P13-EVD-02", "title": "Five acknowledged-transfer kill and exact successor replay trials", "owning_phase": 13, "safety_critical": true, "tests": ["TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials"]},
+    {"id": "P13-EVD-10", "title": "Final Phase 13 verification runner and registry consistency", "owning_phase": 13, "safety_critical": true, "tests": ["scripts/phase13/main.go", "TestRequirementsRegistryConsistency"]},
     {"id": "TEST-01", "title": "Post-ack leader kill and retry", "owning_phase": 14, "safety_critical": true, "tests": []},
     {"id": "TEST-02", "title": "Recovery-time measurement campaign", "owning_phase": 14, "safety_critical": true, "tests": []}
   ]

@@ -126,10 +126,9 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"consensus init",
 			"consensus verify",
 			"consensus run (consensus-only)",
-			"serve (replicated-rsm)",
+			"serve (replicated-rsm, optional --metrics-addr / --obs-mode)",
 		},
 		UnsupportedCapabilities: []string{
-			"expanded-observability-and-fault-controls (Phase 13)",
 			"stress-campaign-and-release-freeze (Phase 14-15)",
 		},
 	}

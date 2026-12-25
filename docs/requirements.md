@@ -686,3 +686,16 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P12-I29** | Post-ack leader kill and exact successor replay preserve one effect and version T | `TestP12INT02_AcknowledgedLeaderKillAndExactReplay` |
 | **P12-INT-03** | Ten real native leader-kill to fresh-write recovery trials | `TestP12INT03_TenNativeFreshWriteRecoveryTrials` |
 | **P12-INT-10** | Final Phase 12 verification runner and registry consistency | `scripts/phase12/main.go`, `TestRequirementsRegistryConsistency` |
+| **OPS-01** | Distinct cluster directories, bounded observability, and fault isolation | `TestP13LOG01_04_TypedGrammarAndSanitization`, `TestP13LOG05_QueueSaturationAndWriterError`, `TestP13LOG06_07_08_SamplingRotationAndClockSafety`, `TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets`, `TestP13FLT01_ReleaseBinaryHasNoFaultSurface`, `TestP13FLT02_03_07_LifecycleAndIncarnationFencing`, `TestP13LOG09_EVD03_04_05_AnalyzerAndNegativeControls`, `TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction`, `TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials`, `TestP13OPS03_And_EVD06_MinorityStaleLeaderAndTelemetryModes` |
+| **P13-INV-01** | No observer authority over consensus or recovery | `TestP13LOG05_QueueSaturationAndWriterError`, `TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction` |
+| **P13-INV-06** | Passive health checks never append barriers or mutate state | `TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction` |
+| **P13-INV-09** | Bounded telemetry queue, record, scrape, and log retention | `TestP13LOG05_QueueSaturationAndWriterError`, `TestP13LOG06_07_08_SamplingRotationAndClockSafety` |
+| **P13-INV-10** | Redacted default telemetry without secret or value leaks | `TestP13LOG01_04_TypedGrammarAndSanitization`, `TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction` |
+| **P13-INV-11** | Finite enumerated metric dimensions under 2048 series cap | `TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets` |
+| **P13-INV-18** | Release binaries expose no fault-control routes or flags | `TestP13FLT01_ReleaseBinaryHasNoFaultSurface` |
+| **P13-INV-21** | Incarnation fencing cancels stale fixture actions on restart | `TestP13FLT02_03_07_LifecycleAndIncarnationFencing` |
+| **P13-INV-25** | Minority isolated stale leader refuses strong reads | `TestP13OPS03_And_EVD06_MinorityStaleLeaderAndTelemetryModes` |
+| **P13-INV-28** | Evidence analyzer rejects missing, duplicate, stale, or tampered artifacts | `TestP13LOG09_EVD03_04_05_AnalyzerAndNegativeControls` |
+| **P13-EVD-01** | Five real fresh-write recovery trials after leader exit | `TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials` |
+| **P13-EVD-02** | Five acknowledged-transfer kill and exact successor replay trials | `TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials` |
+| **P13-EVD-10** | Final Phase 13 verification runner and registry consistency | `scripts/phase13/main.go`, `TestRequirementsRegistryConsistency` |

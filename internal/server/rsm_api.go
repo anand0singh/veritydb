@@ -27,9 +27,7 @@ const (
 )
 
 func (c *ConsensusRuntime) emitRespAttempt(ev ResponseWriteEvent) {
-	if c.opts.OnResponseWriteAttempt != nil {
-		c.opts.OnResponseWriteAttempt(ev)
-	}
+	c.bridgeResponseEvent(ev)
 }
 
 func (c *ConsensusRuntime) baseTxnResponse(attemptID string) protocol.ReplicatedTxnResponse {

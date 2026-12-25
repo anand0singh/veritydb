@@ -230,8 +230,8 @@ func TestLocalCLICapabilitiesAndRegressions(t *testing.T) {
 		t.Fatalf("capabilities missing local/session/read-v2 commands: %+v", caps.SupportedCommands)
 	}
 	joinedUnsup := strings.Join(caps.UnsupportedCapabilities, ",")
-	if !strings.Contains(joinedUnsup, "Phase 13") {
-		t.Fatalf("capabilities missing Phase 13+ unsupported disclosures: %+v", caps.UnsupportedCapabilities)
+	if !strings.Contains(joinedUnsup, "Phase 14") {
+		t.Fatalf("capabilities missing Phase 14+ unsupported disclosures: %+v", caps.UnsupportedCapabilities)
 	}
 
 	// Top-level distributed CLI commands now route through pkg/client and reject missing flags with exit 2.

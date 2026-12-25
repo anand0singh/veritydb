@@ -141,7 +141,6 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"down",
 		},
 		UnsupportedCapabilities: []string{
-			"fault-injection-control (Phase 13)",
 			"recovery-demo-campaign (Phase 14-15)",
 		},
 	}
