@@ -1,4 +1,4 @@
-.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-phase-10 verify-phase-11 verify-phase-12 verify-phase-12-container verify-phase-13 verify-phase-13-container verify-phase-14 verify-phase-14-model verify-phase-14-simulation verify-phase-14-faults verify-phase-14-acceptance verify-phase-14-stress verify-phase-14-fuzz verify-phase-14-bench verify-phase-14-container verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes verify-snapshot-processes verify-compaction-processes verify-launcher-processes verify-ops-processes
+.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-phase-10 verify-phase-11 verify-phase-12 verify-phase-12-container verify-phase-13 verify-phase-13-container verify-phase-14 verify-phase-14-model verify-phase-14-simulation verify-phase-14-faults verify-phase-14-acceptance verify-phase-14-stress verify-phase-14-fuzz verify-phase-14-bench verify-phase-14-container verify-phase-15 verify-phase-15-build verify-phase-15-demo verify-phase-15-evidence verify-phase-15-docs verify-phase-15-release verify-phase-15-container verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes verify-snapshot-processes verify-compaction-processes verify-launcher-processes verify-ops-processes
 
 build:
 	go build ./cmd/verityd ./cmd/verityctl ./cmd/veritycluster
@@ -129,3 +129,24 @@ verify-phase-14-bench:
 
 verify-phase-14-container:
 	go run ./scripts/phase14 --mode container
+
+verify-phase-15:
+	go run ./scripts/phase15 --mode all
+
+verify-phase-15-build:
+	go run ./scripts/phase15 --mode build
+
+verify-phase-15-demo:
+	go run ./scripts/phase15 --mode demo
+
+verify-phase-15-evidence:
+	go run ./scripts/phase15 --mode evidence
+
+verify-phase-15-docs:
+	go run ./scripts/phase15 --mode docs
+
+verify-phase-15-release:
+	go run ./scripts/phase15 --mode release
+
+verify-phase-15-container:
+	go run ./scripts/phase15 --mode container

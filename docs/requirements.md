@@ -731,3 +731,33 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P14-INV-28** | Complete trial accounting and invalid-cut separation | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `TestP14ACC02_TwentyValidTargetTrials` |
 | **P14-INV-29** | Honest integer-nanosecond recovery and benchmark statistics | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `TestP14ACC04_TwentyExitGatedFreshWriteTrials`, `TestP14BEN01_LocalDurableBaseline`, `TestP14BEN02_03_DistributedBenchMatrix` |
 | **P14-INV-30** | Nonregression and deterministic reducer verification | `TestP14RFT09_DeterministicScheduleReducer`, `TestRequirementsRegistryConsistency` |
+| **P15-INV-01** | Candidate identity and frozen provenance | `scripts/phase15/main.go`, `TestRequirementsRegistryConsistency` |
+| **P15-INV-02** | Evidence authenticity of observed results | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `scripts/phase15/main.go` |
+| **P15-INV-03** | Durable local acknowledgment and WAL recovery | `TestLocalCrashKillAfterExternalAck`, `TestTxnCrashPostSyncAndRejectedMatrix` |
+| **P15-INV-04** | Consensus authority for replicated state | `TestP07INT10BoundaryAndIsolationAudit`, `TestP06INT11BuildGraphIsolationAndRuntimeSecurity` |
+| **P15-INV-05** | Stable elections and durable votes | `TestP06ELC04PersistedVoteAfterProcessCrash`, `TestP14RFT09_ThreeHundredSeedScheduleCampaign` |
+| **P15-INV-06** | Current-term quorum commitment | `TestP06CMT04ReachableOldTermCounterexample`, `TestP14RFT09_ThreeHundredSeedScheduleCampaign` |
+| **P15-INV-07** | Exact response correlation and stale fencing | `TestP05LIF02FullResponseCorrelationMatrix`, `TestP06CMT05StaleSuccessesAfterLeadershipChange` |
+| **P15-INV-08** | Committed-only prefix application | `TestP06INT06RestartAllAndReacquireCommitKnowledge`, `TestP14RFT10_TransitionOrderRacesAndCleanup` |
+| **P15-INV-09** | Atomic logical publication of batches | `TestP14MDL05_06_NegativeControls`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P15-INV-10** | Deterministic decisions and failure taxonomy | `TestP14MDL04_SequentialModelCampaign`, `TestP14BEN04_MixedHighContentionStress` |
+| **P15-INV-11** | Terminal acknowledgment follows commit and apply | `TestP07APL01Through07CommitApplyOrderPauseAndStepDown`, `TestP14RFT10_TransitionOrderRacesAndCleanup` |
+| **P15-INV-12** | Logical identity preservation across retries | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP14ACC02_TwentyValidTargetTrials` |
+| **P15-INV-13** | Immutable original results and refusal semantics | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P15-INV-14** | Client crash safety across `PENDING` and `RESULT_READY` | `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay`, `TestP12SES05_ResultPersistFailedSeparatesRemoteAcceptance` |
+| **P15-INV-15** | Fresh strong read barrier and stale leader refusal | `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite`, `TestP13OPS03_And_EVD06_MinorityStaleLeaderAndTelemetryModes` |
+| **P15-INV-16** | Explicit `LOCAL` and `AT_VERSION` read semantics | `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P15-INV-17** | Canonical snapshot completeness and equivalence | `TestP10RPL01_02_03_04_05_ThreePathReplayEquivalence`, `TestP14BEN06_SnapshotCompactionRestartMetrics` |
+| **P15-INV-18** | Safe durable manifest selection | `TestP10INT03_KillBeforePublishAndPostInstallRestart`, `TestP11INT04_KillAfterCompactionManifestSyncBeforePublish` |
+| **P15-INV-19** | Physical log reclamation preserves history and suffix | `TestP11DUR05_06_07_08_PinProtectionReclamationOrphansAndCorruptFailClosed`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P15-INV-20** | Verified lagging follower snapshot catch-up | `TestP10XFR_ReceiptStagedNeverAdvancesMatchAndApplyGenFence`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P15-INV-21** | Non-destructive deployment and ownership locks | `TestP12INT01_And_CLI_NativeCleanQuickstart`, `TestP12NAT05_OccupiedPortPreservesSentinelAndData` |
+| **P15-INV-22** | Bounded queues, retries, staging, and telemetry | `TestP13LOG05_QueueSaturationAndWriterError`, `TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets` |
+| **P15-INV-23** | Passive health and metrics observation | `TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction` |
+| **P15-INV-24** | Fault isolation from release binaries | `TestP13FLT01_ReleaseBinaryHasNoFaultSurface`, `TestCLISubprocessUnsupported` |
+| **P15-INV-25** | Named acceptance effect (`875/425`, sum `1300`, `V`) | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP14ACC02_TwentyValidTargetTrials` |
+| **P15-INV-26** | Independent fresh-write recovery measurement | `TestP14ACC02_TwentyValidTargetTrials`, `TestP14ACC04_TwentyExitGatedFreshWriteTrials` |
+| **P15-INV-27** | Independent checker and negative controls | `TestP14MDL05_06_NegativeControls`, `TestP14MDL07_08_09_OverlapAmbiguityBruteForceAndBudget` |
+| **P15-INV-28** | Reproducible public workflow, links, and SDK | `TestP15DOC_LinksPrivacyAndSDKIsolation`, `scripts/phase15/main.go` |
+| **P15-INV-29** | Honest public scope, privacy, and archive safety | `TestP15DOC_LinksPrivacyAndSDKIsolation`, `TestP15REL_ArchiveNegativeControls` |
+| **P15-INV-30** | Hard release gate blocks incomplete/`NO-GO` | `TestP15REL_ArchiveNegativeControls`, `scripts/phase15/main.go` |
