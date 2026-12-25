@@ -13,9 +13,9 @@ import (
 
 const (
 	// PhaseIdentifier records the current implemented milestone boundary.
-	PhaseIdentifier = "phase-13"
+	PhaseIdentifier = "phase-14"
 	// BuildVersion records the current VerityDB pre-release specification tag.
-	BuildVersion = "0.13.0-obs"
+	BuildVersion = "0.14.0-rc"
 	// SemanticsEpoch8 identifies Phase 08 deduplicating client session semantics.
 	SemanticsEpoch8 = 8
 )

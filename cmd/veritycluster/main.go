@@ -46,10 +46,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runControlNoNode(args[0], args[1:], stdout, stderr)
 	case "stop-node", "start-node", "restart-node", "kill-node":
 		return runControlNode(args[0], args[1:], stdout, stderr)
-	case "partition", "heal", "demo":
+	case "partition", "heal":
 		return writeError(stderr, hasJSONFlag(args[1:]), 1, model.FormatCodedError(
 			model.ErrNotImplemented, model.CategoryUnsupported, "command",
-			"veritycluster %q is deferred to Phase 13-14 fault-injection and stress milestones", args[0]))
+			"veritycluster %q is fixture-only (internal/testkit/raftfix); release binaries expose no network fault controls", args[0]))
+	case "demo":
+		return runDemo(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -73,9 +75,10 @@ Supported commands:
   restart-node --workspace <dir> --node <node-1|node-2|node-3> [--json]
   kill-node --workspace <dir> --node <node-1|node-2|node-3> [--json]
   down --workspace <dir> [--json]
+  demo --scenario post-ack-retry [--workspace <dir>] [--verityd <path>] [--peer-base-port 19001] [--client-base-port 19101] [--json]
 
-Deferred to Phase 13-14 (exits 1 with ERR_NOT_IMPLEMENTED):
-  partition, heal, demo`)
+Fixture-only (refused on release binaries; exits 1 with ERR_NOT_IMPLEMENTED):
+  partition, heal`)
 }
 
 func hasJSONFlag(args []string) bool {
@@ -139,9 +142,10 @@ func runCapabilities(args []string, stdout, stderr io.Writer) int {
 			"restart-node",
 			"kill-node",
 			"down",
+			"demo --scenario post-ack-retry",
 		},
 		UnsupportedCapabilities: []string{
-			"recovery-demo-campaign (Phase 14-15)",
+			"network-fault-injection (fixture-only internal/testkit/raftfix)",
 		},
 	}
 	if *jsonOut {

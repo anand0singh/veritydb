@@ -699,3 +699,35 @@ This registry defines stable requirement identifiers across all 15 milestones. *
 | **P13-EVD-01** | Five real fresh-write recovery trials after leader exit | `TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials` |
 | **P13-EVD-02** | Five acknowledged-transfer kill and exact successor replay trials | `TestP13OPS01_02_EVD01_02_FiveReplayAndFiveFreshWriteTrials` |
 | **P13-EVD-10** | Final Phase 13 verification runner and registry consistency | `scripts/phase13/main.go`, `TestRequirementsRegistryConsistency` |
+| **TEST-01** | Post-ack leader kill and retry (named + 20 valid target trials) | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP14ACC02_TwentyValidTargetTrials` |
+| **TEST-02** | Separate 20-trial exit-gated fresh-write recovery cohort | `TestP14ACC04_TwentyExitGatedFreshWriteTrials` |
+| **P14-INV-01** | Durable vote uniqueness across restarts | `TestP14RFT09_ThreeHundredSeedScheduleCampaign`, `TestP06ELC04PersistedVoteAfterProcessCrash` |
+| **P14-INV-02** | Election safety (at most one leader per term) | `TestP14RFT09_ThreeHundredSeedScheduleCampaign`, `TestP06ELC12GeneratedElectionSafety` |
+| **P14-INV-03** | Prefix identity and same-term conflict refusal | `TestP14RFT09_ThreeHundredSeedScheduleCampaign`, `TestP06APP06SameTermIndexWithDifferentBytes` |
+| **P14-INV-04** | Committed-prefix preservation across elections | `TestP14RFT09_ThreeHundredSeedScheduleCampaign`, `TestP06CMT10LeaderCompletenessThroughRepeatedElections` |
+| **P14-INV-05** | Current-term majority commitment restriction | `TestP06CMT04ReachableOldTermCounterexample`, `TestP14RFT09_ThreeHundredSeedScheduleCampaign` |
+| **P14-INV-06** | Consecutive applied prefix with no skips | `TestP14MDL04_SequentialModelCampaign`, `TestP14RFT10_TransitionOrderRacesAndCleanup` |
+| **P14-INV-07** | Atomic multi-key batch visibility | `TestP14MDL05_06_NegativeControls`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P14-INV-08** | Deterministic business failure reproduction | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestP14MDL04_SequentialModelCampaign` |
+| **P14-INV-09** | Acknowledgment safety bound to commit and apply | `TestP14MDL05_06_NegativeControls`, `TestP14RFT10_TransitionOrderRacesAndCleanup` |
+| **P14-INV-10** | Identity effect uniqueness (at-most-once execution) | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP14ACC02_TwentyValidTargetTrials`, `TestP14BEN04_MixedHighContentionStress` |
+| **P14-INV-11** | Immutable outcome retention across replays | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P14-INV-12** | Refusal semantics for gaps and conflicts | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P14-INV-13** | Durable client progression (`PENDING` -> `RESULT_READY`) | `TestP12SES07_08_MalformedThenReplayAndStickyUnknown`, `TestP08INT03And04ResponseLossClientCrashAndRejectedReplay` |
+| **P14-INV-14** | Strong read fresh barrier authorization | `TestP14MDL05_06_NegativeControls`, `TestP09INT01And02_IsolatedStaleLeaderVsSuccessorWrite` |
+| **P14-INV-15** | Real-time serializability and ambiguity handling | `TestP14MDL07_08_09_OverlapAmbiguityBruteForceAndBudget`, `TestP14MDL10_TwoHundredMixedHistoriesCampaign` |
+| **P14-INV-16** | Exact cut matching for strong, historical, and local reads | `TestP14MDL05_06_NegativeControls`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P14-INV-17** | Version bounds and ternary metadata distinction | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestPostAckLeaderFailureRetryExactlyOnce` |
+| **P14-INV-18** | No-quorum safety refuses fresh strong successes | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP09INT03_MajorityAndNoQuorum` |
+| **P14-INV-19** | Snapshot completeness and replay equivalence | `TestP10RPL01_02_03_04_05_ThreePathReplayEquivalence`, `TestP14BEN06_SnapshotCompactionRestartMetrics` |
+| **P14-INV-20** | Selected generation manifest integrity | `TestP10INT03_KillBeforePublishAndPostInstallRestart`, `TestP11INT04_KillAfterCompactionManifestSyncBeforePublish` |
+| **P14-INV-21** | Safe prefix reclamation with pin protection | `TestP11DUR05_06_07_08_PinProtectionReclamationOrphansAndCorruptFailClosed`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P14-INV-22** | Verified snapshot catch-up without staged match | `TestP10XFR_ReceiptStagedNeverAdvancesMatchAndApplyGenFence`, `TestP11INT01_AutoOfflineFollowerCompactionAndCatchUp` |
+| **P14-INV-23** | Restart authorization and common-cut convergence | `TestPostAckLeaderFailureRetryExactlyOnce`, `TestP06INT06RestartAllAndReacquireCommitKnowledge` |
+| **P14-INV-24** | Fault control isolation from release binaries | `TestP13FLT01_ReleaseBinaryHasNoFaultSurface`, `TestCLISubprocessUnsupported` |
+| **P14-INV-25** | Bounded resource usage and cleanup | `TestP13LOG05_QueueSaturationAndWriterError`, `TestP13MET01_02_03_04_ExpositionCardinalityAndBuckets` |
+| **P14-INV-26** | Oracle independence and negative controls | `TestP14MDL01_02_03_IndependenceAndSequentialOracle`, `TestP14MDL05_06_NegativeControls`, `TestP14MDL07_08_09_OverlapAmbiguityBruteForceAndBudget` |
+| **P14-INV-27** | Manifest SHA-256 and evidence integrity | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `scripts/phase14/main.go` |
+| **P14-INV-28** | Complete trial accounting and invalid-cut separation | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `TestP14ACC02_TwentyValidTargetTrials` |
+| **P14-INV-29** | Honest integer-nanosecond recovery and benchmark statistics | `TestP14BEN09_And_ACC08_10_StatsAuditAndManifestControls`, `TestP14ACC04_TwentyExitGatedFreshWriteTrials`, `TestP14BEN01_LocalDurableBaseline`, `TestP14BEN02_03_DistributedBenchMatrix` |
+| **P14-INV-30** | Nonregression and deterministic reducer verification | `TestP14RFT09_DeterministicScheduleReducer`, `TestRequirementsRegistryConsistency` |

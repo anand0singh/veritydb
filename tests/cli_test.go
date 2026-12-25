@@ -134,7 +134,6 @@ func TestCLISubprocessUnsupported(t *testing.T) {
 		{"verityd", []string{"status", "--json"}},
 		{"veritycluster", []string{"partition", "--json"}},
 		{"veritycluster", []string{"heal", "--json"}},
-		{"veritycluster", []string{"demo", "--json"}},
 	}
 
 	for _, tc := range cases {

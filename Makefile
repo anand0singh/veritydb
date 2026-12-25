@@ -1,4 +1,4 @@
-.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-phase-10 verify-phase-11 verify-phase-12 verify-phase-12-container verify-phase-13 verify-phase-13-container verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes verify-snapshot-processes verify-compaction-processes verify-launcher-processes verify-ops-processes
+.PHONY: build fmt-check vet test test-repeat test-race fuzz verify-phase-01 verify-phase-02 verify-phase-03 verify-phase-04 verify-phase-05 verify-phase-06 verify-phase-07 verify-phase-08 verify-phase-09 verify-phase-10 verify-phase-11 verify-phase-12 verify-phase-12-container verify-phase-13 verify-phase-13-container verify-phase-14 verify-phase-14-model verify-phase-14-simulation verify-phase-14-faults verify-phase-14-acceptance verify-phase-14-stress verify-phase-14-fuzz verify-phase-14-bench verify-phase-14-container verify-transport-scenarios verify-transport-processes verify-raft-scenarios verify-raft-processes verify-rsm-processes verify-session-processes verify-read-processes verify-snapshot-processes verify-compaction-processes verify-launcher-processes verify-ops-processes
 
 build:
 	go build ./cmd/verityd ./cmd/verityctl ./cmd/veritycluster
@@ -102,3 +102,30 @@ verify-phase-13-container:
 
 verify-ops-processes:
 	go test -v -count=1 ./tests -run TestP13
+
+verify-phase-14:
+	go run ./scripts/phase14 --mode all
+
+verify-phase-14-model:
+	go run ./scripts/phase14 --mode model
+
+verify-phase-14-simulation:
+	go run ./scripts/phase14 --mode simulation
+
+verify-phase-14-faults:
+	go run ./scripts/phase14 --mode faults
+
+verify-phase-14-acceptance:
+	go run ./scripts/phase14 --mode acceptance
+
+verify-phase-14-stress:
+	go run ./scripts/phase14 --mode stress
+
+verify-phase-14-fuzz:
+	go run ./scripts/phase14 --mode fuzz
+
+verify-phase-14-bench:
+	go run ./scripts/phase14 --mode bench
+
+verify-phase-14-container:
+	go run ./scripts/phase14 --mode container
