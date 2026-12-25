@@ -145,11 +145,45 @@ func TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction(t *testing.T) {
 	}
 	_ = s.Close()
 
-	// Record commit index, hammer 200 passive /health/ready probes, verify ZERO log growth!
-	stBefore, err := sdk.Status(context.Background(), sdk.Endpoints()[0])
-	if err != nil {
-		t.Fatalf("Status before: %v", err)
+	// Wait for all 3 nodes to converge to the secret write's commit/last-log index
+	// before recording the passive health baseline (so in-flight follower replication
+	// of the write is never confused with probe-induced log growth).
+	eps := sdk.Endpoints()
+	beforeStatuses := make([]client.NodeStatus, len(eps))
+	convDL := time.Now().Add(10 * time.Second)
+	for {
+		allOK := true
+		var maxLog uint64
+		for i, ep := range eps {
+			st, serr := sdk.Status(context.Background(), ep)
+			if serr != nil {
+				allOK = false
+				break
+			}
+			beforeStatuses[i] = st
+			if st.LastLogIndex > maxLog {
+				maxLog = st.LastLogIndex
+			}
+		}
+		if allOK {
+			converged := true
+			for _, st := range beforeStatuses {
+				if st.CommitIndex != maxLog || st.LastLogIndex != maxLog || st.PublishedAppliedIndex != maxLog {
+					converged = false
+					break
+				}
+			}
+			if converged {
+				break
+			}
+		}
+		if time.Now().After(convDL) {
+			t.Fatalf("cluster did not converge after secret write: %+v", beforeStatuses)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
+
+	// Hammer 200 passive /health/ready probes and verify ZERO log/commit growth!
 	hcl := &http.Client{Timeout: 2 * time.Second}
 	for i := 0; i < 200; i++ {
 		resp, err := hcl.Get(fmt.Sprintf("http://127.0.0.1:%d/health/ready", clientBase))
@@ -161,9 +195,18 @@ func TestP13MET01_06_09_LiveOpsMetricsPassiveHealthAndRedaction(t *testing.T) {
 			t.Fatalf("health probe %d HTTP %d", i, resp.StatusCode)
 		}
 	}
-	stAfter, _ := sdk.Status(context.Background(), sdk.Endpoints()[0])
-	if stAfter.CommitIndex != stBefore.CommitIndex {
-		t.Fatalf("200 passive health probes grew commit index: %d -> %d", stBefore.CommitIndex, stAfter.CommitIndex)
+	for i, ep := range eps {
+		stAfter, err := sdk.Status(context.Background(), ep)
+		if err != nil {
+			t.Fatalf("Status after (%s): %v", ep, err)
+		}
+		if stAfter.CommitIndex != beforeStatuses[i].CommitIndex || stAfter.LastLogIndex != beforeStatuses[i].LastLogIndex {
+			t.Fatalf("200 passive health probes grew log/commit on %s (term %d->%d, role %s->%s): commit %d->%d last_log %d->%d",
+				stAfter.NodeID, beforeStatuses[i].CurrentTerm, stAfter.CurrentTerm,
+				beforeStatuses[i].Role, stAfter.Role,
+				beforeStatuses[i].CommitIndex, stAfter.CommitIndex,
+				beforeStatuses[i].LastLogIndex, stAfter.LastLogIndex)
+		}
 	}
 
 	// Scrape and independently validate /metrics exposition!

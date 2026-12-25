@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -205,21 +204,10 @@ func newRaftClusterHarness(t *testing.T, heartbeatMS, minElMS, maxElMS int) *raf
 	peerAddrs := make(map[string]string, 3)
 	clientAddrs := make(map[string]string, 3)
 	nodeDirs := make(map[string]string, 3)
-	for _, id := range ids {
-		pLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		peerAddrs[id] = pLn.Addr().String()
-		_ = pLn.Close()
-
-		cLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		clientAddrs[id] = cLn.Addr().String()
-		_ = cLn.Close()
-
+	reservedAddrs := reserveUniqueLoopbackAddrs(t, len(ids)*2)
+	for i, id := range ids {
+		peerAddrs[id] = reservedAddrs[i*2]
+		clientAddrs[id] = reservedAddrs[i*2+1]
 		nodeDirs[id] = filepath.Join(root, id)
 	}
 

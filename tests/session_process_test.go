@@ -534,13 +534,14 @@ func TestP08RTY07LegacyPhase07DirectoryRefused(t *testing.T) {
 	root := t.TempDir()
 	cfgDir := filepath.Join(root, "node-1")
 	cfgPath := filepath.Join(root, "cluster.json")
+	addrs := reserveUniqueLoopbackAddrs(t, 6)
 	rawCfg := map[string]any{
 		"schema_version": 1,
 		"cluster_id":     "77777777-0707-4707-8707-000000000007",
 		"members": []map[string]any{
-			{"node_id": "node-1", "peer_addr": reserveLoopbackAddr(t), "client_addr": reserveLoopbackAddr(t), "data_dir": cfgDir},
-			{"node_id": "node-2", "peer_addr": reserveLoopbackAddr(t), "client_addr": reserveLoopbackAddr(t), "data_dir": filepath.Join(root, "node-2")},
-			{"node_id": "node-3", "peer_addr": reserveLoopbackAddr(t), "client_addr": reserveLoopbackAddr(t), "data_dir": filepath.Join(root, "node-3")},
+			{"node_id": "node-1", "peer_addr": addrs[0], "client_addr": addrs[1], "data_dir": cfgDir},
+			{"node_id": "node-2", "peer_addr": addrs[2], "client_addr": addrs[3], "data_dir": filepath.Join(root, "node-2")},
+			{"node_id": "node-3", "peer_addr": addrs[4], "client_addr": addrs[5], "data_dir": filepath.Join(root, "node-3")},
 		},
 	}
 	b, _ := json.MarshalIndent(rawCfg, "", "  ")

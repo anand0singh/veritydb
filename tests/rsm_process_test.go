@@ -133,25 +133,42 @@ type rsmClusterHarness struct {
 	cl          *rsmclient.Client
 }
 
+var (
+	uniquePortMu     sync.Mutex
+	uniquePortCursor = 18000
+)
+
 func reserveUniqueLoopbackAddrs(t testing.TB, count int) []string {
 	t.Helper()
-	lns := make([]net.Listener, count)
-	addrs := make([]string, count)
-	for i := 0; i < count; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			for j := 0; j < i; j++ {
-				_ = lns[j].Close()
-			}
-			t.Fatal(err)
+	uniquePortMu.Lock()
+	defer uniquePortMu.Unlock()
+	for attempt := 0; attempt < 400; attempt++ {
+		base := uniquePortCursor
+		uniquePortCursor += 20
+		if uniquePortCursor > 23900 {
+			uniquePortCursor = 18000
 		}
-		lns[i] = ln
-		addrs[i] = ln.Addr().String()
+		lns := make([]net.Listener, 0, count)
+		addrs := make([]string, 0, count)
+		ok := true
+		for i := 0; i < count; i++ {
+			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", base+i))
+			if err != nil {
+				ok = false
+				break
+			}
+			lns = append(lns, ln)
+			addrs = append(addrs, ln.Addr().String())
+		}
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+		if ok {
+			return addrs
+		}
 	}
-	for _, ln := range lns {
-		_ = ln.Close()
-	}
-	return addrs
+	t.Fatalf("unable to reserve %d unique non-ephemeral loopback ports", count)
+	return nil
 }
 
 func reserveLoopbackAddr(t testing.TB) string {
@@ -174,9 +191,10 @@ func newRSMClusterHarness(t testing.TB, withRelays bool, heartbeatMS, minElMS, m
 	clientURLs := make(map[string]string, 3)
 	nodeDirs := make(map[string]string, 3)
 	epMap := make(map[string]string, 3)
-	for _, id := range ids {
-		peerAddrs[id] = reserveLoopbackAddr(t)
-		clientAddrs[id] = reserveLoopbackAddr(t)
+	reservedAddrs := reserveUniqueLoopbackAddrs(t, len(ids)*2)
+	for i, id := range ids {
+		peerAddrs[id] = reservedAddrs[i*2]
+		clientAddrs[id] = reservedAddrs[i*2+1]
 		clientURLs[id] = "http://" + clientAddrs[id]
 		epMap[clientURLs[id]] = id
 		nodeDirs[id] = filepath.Join(root, id)
